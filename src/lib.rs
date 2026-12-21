@@ -1,0 +1,495 @@
+//! Parses Claude Code session logs into per-day counts. Only counts, ratios and
+//! hashes are kept: no message text, no file paths, no prompts.
+use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+pub const MIN_SESSIONS: usize = 20;
+
+fn h<T: Hash + ?Sized>(t: &T) -> u64 {
+    let mut s = DefaultHasher::new();
+    t.hash(&mut s);
+    s.finish()
+}
+
+/// Days since 1970-01-01 (Hinnant's algorithm).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
+}
+
+pub fn parse_day(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    Some(days_from_civil(s.get(0..4)?.parse().ok()?, s.get(5..7)?.parse().ok()?, s.get(8..10)?.parse().ok()?))
+}
+
+pub fn fmt_day(d: i64) -> String {
+    let (y, m, dd) = civil_from_days(d);
+    format!("{y:04}-{m:02}-{dd:02}")
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Agg {
+    pub sessions: HashSet<u64>,
+    pub turns: u64,
+    pub models: BTreeMap<String, u64>,
+    pub think_blocks: u64,
+    pub think_visible: u64,
+    pub think_text_len: u64,
+    pub think_sig_len: u64,
+    pub reads: u64,
+    pub edits: u64,
+    pub edit_checked: u64,
+    pub blind_edits: u64,
+    pub tool_calls: u64,
+    pub retry_loops: u64,
+}
+
+impl Agg {
+    pub fn merge(&mut self, o: &Agg) {
+        self.sessions.extend(&o.sessions);
+        for (k, v) in &o.models {
+            *self.models.entry(k.clone()).or_default() += v;
+        }
+        self.turns += o.turns;
+        self.think_blocks += o.think_blocks;
+        self.think_visible += o.think_visible;
+        self.think_text_len += o.think_text_len;
+        self.think_sig_len += o.think_sig_len;
+        self.reads += o.reads;
+        self.edits += o.edits;
+        self.edit_checked += o.edit_checked;
+        self.blind_edits += o.blind_edits;
+        self.tool_calls += o.tool_calls;
+        self.retry_loops += o.retry_loops;
+    }
+}
+
+#[derive(Default)]
+struct Sess {
+    read_paths: HashSet<u64>,
+    last_call: u64,
+    streak: u32,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub days: BTreeMap<i64, Agg>,
+    sess: HashMap<u64, Sess>,
+    seen: HashSet<u64>,
+    pub lines: u64,
+    pub bad_lines: u64,
+    /// Per-file scope: read/retry tracking is per (file, session) so a sub-agent's edits
+    /// are judged against its own reads, not the parent's.
+    pub scope: u64,
+}
+
+impl State {
+    /// Feed one JSONL line. Unknown record types are ignored.
+    pub fn ingest(&mut self, line: &str) {
+        // cheap pre-filter: skip the many large record types we do not use
+        if !line.contains("\"type\":\"assistant\"") && !line.contains("\"type\":\"user\"") {
+            return;
+        }
+        self.lines += 1;
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            self.bad_lines += 1;
+            return;
+        };
+        let Some(day) = v["timestamp"].as_str().and_then(parse_day) else { return };
+        let Some(sid) = v["sessionId"].as_str() else { return };
+        let sid = h(sid);
+        let content = &v["message"]["content"];
+        match v["type"].as_str() {
+            Some("user") => {
+                let prompt = v["isSidechain"] != json!(true)
+                    && (content.is_string()
+                        || content.as_array().is_some_and(|a| {
+                            a.iter().any(|b| b["type"] == "text") && !a.iter().any(|b| b["type"] == "tool_result")
+                        }));
+                let d = self.days.entry(day).or_default();
+                d.sessions.insert(sid);
+                d.turns += prompt as u64;
+            }
+            Some("assistant") => self.assistant(day, sid, &v),
+            _ => {}
+        }
+    }
+
+    fn first_time<T: Hash + ?Sized>(&mut self, tag: &str, t: &T) -> bool {
+        self.seen.insert(h(&(tag, h(t))))
+    }
+
+    fn assistant(&mut self, day: i64, sid: u64, v: &Value) {
+        let msg = &v["message"];
+        let model = msg["model"].as_str().unwrap_or("unknown");
+        if model == "<synthetic>" {
+            return;
+        }
+        let msg_id = msg["id"].as_str().map(str::to_owned);
+        let new_msg = msg_id.as_deref().is_none_or(|id| self.first_time("m", id));
+        let mut agg = Agg::default();
+        agg.sessions.insert(sid);
+        if new_msg {
+            *agg.models.entry(model.to_owned()).or_default() += 1;
+        }
+        for b in msg["content"].as_array().into_iter().flatten() {
+            match b["type"].as_str() {
+                Some("thinking") => {
+                    let sig = b["signature"].as_str().unwrap_or("");
+                    let txt = b["thinking"].as_str().unwrap_or("");
+                    if !self.first_time("t", &(msg_id.as_deref(), sig, txt.len())) {
+                        continue;
+                    }
+                    agg.think_blocks += 1;
+                    agg.think_sig_len += sig.len() as u64;
+                    if !txt.is_empty() {
+                        agg.think_visible += 1;
+                        agg.think_text_len += txt.chars().count() as u64;
+                    }
+                }
+                Some("tool_use") => {
+                    if let Some(id) = b["id"].as_str() {
+                        if !self.first_time("u", id) {
+                            continue;
+                        }
+                    }
+                    self.tool(&mut agg, h(&(self.scope, sid)), b);
+                }
+                _ => {}
+            }
+        }
+        self.days.entry(day).or_default().merge(&agg);
+    }
+
+    fn tool(&mut self, agg: &mut Agg, sid: u64, b: &Value) {
+        let name = b["name"].as_str().unwrap_or("");
+        let input = &b["input"];
+        let s = self.sess.entry(sid).or_default();
+        agg.tool_calls += 1;
+        let call = h(&(name, input.to_string()));
+        if call == s.last_call {
+            s.streak += 1;
+        } else {
+            s.last_call = call;
+            s.streak = 1;
+        }
+        if s.streak == 3 {
+            agg.retry_loops += 1; // one loop = 3 identical consecutive calls; longer streaks count once
+        }
+        let path = input["file_path"].as_str().or_else(|| input["notebook_path"].as_str()).map(h);
+        match name {
+            "Read" => {
+                agg.reads += 1;
+                s.read_paths.extend(path);
+            }
+            "Grep" | "Glob" => agg.reads += 1,
+            "Edit" | "MultiEdit" | "NotebookEdit" => {
+                agg.edits += 1;
+                if let Some(p) = path {
+                    agg.edit_checked += 1;
+                    agg.blind_edits += !s.read_paths.contains(&p) as u64;
+                }
+            }
+            "Write" => agg.edits += 1, // may create a new file, so excluded from the blind-edit rate
+            _ => {}
+        }
+    }
+}
+
+pub fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "jsonl") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn load(dir: &Path) -> std::io::Result<State> {
+    use std::io::BufRead;
+    std::fs::read_dir(dir)?;
+    let mut st = State::default();
+    for f in jsonl_files(dir) {
+        let Ok(file) = std::fs::File::open(&f) else { continue };
+        st.scope = h(&f);
+        for line in std::io::BufReader::new(file).split(b'\n').flatten() {
+            st.ingest(&String::from_utf8_lossy(&line));
+        }
+    }
+    Ok(st)
+}
+
+pub fn window(days: &BTreeMap<i64, Agg>, from: i64, to: i64) -> Agg {
+    let mut a = Agg::default();
+    days.range(from..=to).for_each(|(_, d)| a.merge(d));
+    a
+}
+
+fn ratio(n: u64, d: u64) -> Option<f64> {
+    (d > 0).then(|| n as f64 / d as f64)
+}
+
+pub struct Metric {
+    pub name: &'static str,
+    pub unit: &'static str,
+    pub recent: Option<f64>,
+    pub base: Option<f64>,
+    pub n_recent: u64,
+    pub n_base: u64,
+    pub min_n: u64,
+    pub rel: f64,
+    pub note: &'static str,
+}
+
+impl Metric {
+    pub fn verdict(&self, allowed: bool) -> &'static str {
+        if !allowed {
+            return "no verdict";
+        }
+        let (Some(a), Some(b)) = (self.recent, self.base) else { return "unavailable" };
+        if self.n_recent < self.min_n || self.n_base < self.min_n {
+            return "too few samples";
+        }
+        if (a - b).abs() <= self.rel * b.abs() {
+            "flat"
+        } else if a > b {
+            "up"
+        } else {
+            "down"
+        }
+    }
+}
+
+pub fn metrics(r: &Agg, b: &Agg, rdays: f64, bdays: f64) -> Vec<Metric> {
+    let m = |name, unit, recent, base, n_recent, n_base, min_n, rel, note| Metric { name, unit, recent, base, n_recent, n_base, min_n, rel, note };
+    vec![
+        m("thinking text visible", "share of thinking blocks", ratio(r.think_visible, r.think_blocks), ratio(b.think_visible, b.think_blocks), r.think_blocks, b.think_blocks, 30, 0.10,
+          "0 means thinking is redacted in the logs (empty text, signature only)"),
+        m("thinking text length", "chars per visible block", ratio(r.think_text_len, r.think_visible), ratio(b.think_text_len, b.think_visible), r.think_visible, b.think_visible, 30, 0.15,
+          "only measurable where thinking text is not redacted"),
+        m("thinking signature length", "chars per block (proxy)", ratio(r.think_sig_len, r.think_blocks), ratio(b.think_sig_len, b.think_blocks), r.think_blocks, b.think_blocks, 30, 0.15,
+          "unverified proxy for thinking size; works when text is redacted"),
+        m("read-before-edit", "Read+Grep+Glob per Edit/Write", ratio(r.reads, r.edits), ratio(b.reads, b.edits), r.edits, b.edits, 30, 0.15, ""),
+        m("blind-edit rate", "Edits to a file not Read earlier in the session", ratio(r.blind_edits, r.edit_checked), ratio(b.blind_edits, b.edit_checked), r.edit_checked, b.edit_checked, 30, 0.25,
+          "Write is excluded (it can create files)"),
+        m("retry loops", "per 100 tool calls (3+ identical calls in a row)", ratio(r.retry_loops * 100, r.tool_calls), ratio(b.retry_loops * 100, b.tool_calls), r.tool_calls, b.tool_calls, 200, 0.25, ""),
+        m("sessions per day", "calendar days (context)", Some(r.sessions.len() as f64 / rdays), Some(b.sessions.len() as f64 / bdays), r.sessions.len() as u64, b.sessions.len() as u64, 1, 0.25, "context, not quality"),
+        m("turns per session", "user prompts (context)", ratio(r.turns, r.sessions.len() as u64), ratio(b.turns, b.sessions.len() as u64), r.sessions.len() as u64, b.sessions.len() as u64, 1, 0.25, "context, not quality"),
+    ]
+}
+
+/// Total variation distance between two model-share distributions (0..1).
+pub fn model_shift(r: &Agg, b: &Agg) -> Option<f64> {
+    let (tr, tb): (u64, u64) = (r.models.values().sum(), b.models.values().sum());
+    if tr == 0 || tb == 0 {
+        return None;
+    }
+    let keys: HashSet<&String> = r.models.keys().chain(b.models.keys()).collect();
+    let s: f64 = keys.iter().map(|k| (*r.models.get(*k).unwrap_or(&0) as f64 / tr as f64 - *b.models.get(*k).unwrap_or(&0) as f64 / tb as f64).abs()).sum();
+    Some(s / 2.0)
+}
+
+pub struct Report {
+    pub today: i64,
+    pub recent: Agg,
+    pub base: Agg,
+    pub metrics: Vec<Metric>,
+    pub shift: Option<f64>,
+    pub allowed: bool,
+}
+
+pub fn report(st: &State, today: i64) -> Report {
+    let recent = window(&st.days, today - 6, today);
+    let base = window(&st.days, today - 36, today - 7);
+    let allowed = recent.sessions.len() >= MIN_SESSIONS && base.sessions.len() >= MIN_SESSIONS;
+    Report { today, metrics: metrics(&recent, &base, 7.0, 30.0), shift: model_shift(&recent, &base), allowed, recent, base }
+}
+
+fn shares(a: &Agg) -> Value {
+    let t: u64 = a.models.values().sum();
+    json!(a.models.iter().map(|(k, v)| (k.clone(), json!({"messages": v, "share": *v as f64 / t as f64}))).collect::<BTreeMap<_, _>>())
+}
+
+impl Report {
+    pub fn model_verdict(&self) -> &'static str {
+        match (self.allowed, self.shift) {
+            (false, _) => "no verdict",
+            (_, None) => "unavailable",
+            (_, Some(s)) if s > 0.10 => "changed",
+            _ => "flat",
+        }
+    }
+
+    pub fn to_json(&self, st: &State) -> Value {
+        let ms: Vec<Value> = self.metrics.iter().map(|m| json!({"name": m.name, "unit": m.unit, "recent": m.recent, "baseline": m.base,
+            "n_recent": m.n_recent, "n_baseline": m.n_base, "verdict": m.verdict(self.allowed), "note": m.note})).collect();
+        let days: Vec<Value> = st.days.iter().map(|(d, a)| json!({"day": fmt_day(*d), "sessions": a.sessions.len(), "turns": a.turns,
+            "thinking_blocks": a.think_blocks, "thinking_visible": a.think_visible, "reads": a.reads, "edits": a.edits,
+            "blind_edits": a.blind_edits, "edit_checked": a.edit_checked, "tool_calls": a.tool_calls, "retry_loops": a.retry_loops,
+            "models": a.models})).collect();
+        json!({
+            "recent_window": [fmt_day(self.today - 6), fmt_day(self.today)],
+            "baseline_window": [fmt_day(self.today - 36), fmt_day(self.today - 7)],
+            "sessions": {"recent": self.recent.sessions.len(), "baseline": self.base.sessions.len(), "minimum_per_window": MIN_SESSIONS},
+            "verdicts_allowed": self.allowed,
+            "model_mix": {"recent": shares(&self.recent), "baseline": shares(&self.base), "shift": self.shift, "verdict": self.model_verdict()},
+            "metrics": ms, "days": days,
+            "caveat": CAVEAT,
+        })
+    }
+}
+
+pub const CAVEAT: &str = "Caveat: a change here can come from a different task mix, not only from a model change. These are proxies from your own logs, not a benchmark.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asst(ts: &str, sid: &str, mid: &str, model: &str, blocks: &str) -> String {
+        format!(r#"{{"type":"assistant","timestamp":"{ts}","sessionId":"{sid}","message":{{"id":"{mid}","model":"{model}","content":[{blocks}]}}}}"#)
+    }
+    fn tool(id: &str, name: &str, input: &str) -> String {
+        format!(r#"{{"type":"tool_use","id":"{id}","name":"{name}","input":{input}}}"#)
+    }
+    fn feed(lines: &[String]) -> Agg {
+        let mut st = State::default();
+        lines.iter().for_each(|l| st.ingest(l));
+        window(&st.days, 0, i64::MAX)
+    }
+    const T: &str = "2026-12-01T10:00:00.000Z";
+
+    #[test]
+    fn dates_round_trip() {
+        assert_eq!(parse_day("1970-01-02T00:00:00Z"), Some(1));
+        let d = parse_day("2026-12-22").unwrap();
+        assert_eq!(fmt_day(d), "2026-12-22");
+        assert_eq!(fmt_day(d - 22), "2026-11-30");
+        assert_eq!(parse_day("garbage"), None);
+    }
+
+    #[test]
+    fn parser_skips_junk_and_unknown_records() {
+        let mut st = State::default();
+        for l in ["", "not json", r#"{"type":"assistant","trunc"#, r#"{"type":"assistant"}"#, r#"{"type":"cost-state","x":1}"#, r#"{"type":"assistant","timestamp":"bad","sessionId":"s"}"#] {
+            st.ingest(l);
+        }
+        assert!(st.days.is_empty());
+        assert_eq!(st.bad_lines, 1);
+    }
+
+    #[test]
+    fn models_counted_once_per_message_and_synthetic_skipped() {
+        let t = tool("a", "Read", r#"{"file_path":"/x"}"#);
+        let a = feed(&[asst(T, "s", "m1", "opus", &t), asst(T, "s", "m1", "opus", &t), asst(T, "s", "m2", "sonnet", ""), asst(T, "s", "m3", "<synthetic>", "")]);
+        assert_eq!(a.models["opus"], 1);
+        assert_eq!(a.models["sonnet"], 1);
+        assert_eq!(a.models.len(), 2);
+        assert_eq!(a.reads, 1, "duplicate tool_use id counted once");
+    }
+
+    #[test]
+    fn thinking_redacted_vs_visible() {
+        let th = |sig: &str, txt: &str| format!(r#"{{"type":"thinking","thinking":"{txt}","signature":"{sig}"}}"#);
+        let a = feed(&[asst(T, "s", "m1", "x", &th("abcd", "")), asst(T, "s", "m2", "x", &th("abcdef", "hello"))]);
+        assert_eq!((a.think_blocks, a.think_visible, a.think_text_len, a.think_sig_len), (2, 1, 5, 10));
+        let r = report_for(&a);
+        assert_eq!(r[0].recent, Some(0.5));
+        assert_eq!(r[1].recent, Some(5.0));
+        assert_eq!(r[2].recent, Some(5.0));
+    }
+
+    fn report_for(a: &Agg) -> Vec<Metric> {
+        metrics(a, &Agg::default(), 7.0, 30.0)
+    }
+
+    #[test]
+    fn read_before_edit_ratio() {
+        let b = [tool("1", "Read", r#"{"file_path":"/a"}"#), tool("2", "Grep", r#"{"pattern":"p"}"#), tool("3", "Glob", r#"{"pattern":"q"}"#), tool("4", "Edit", r#"{"file_path":"/a"}"#)].join(",");
+        let a = feed(&[asst(T, "s", "m", "x", &b)]);
+        assert_eq!((a.reads, a.edits), (3, 1));
+        assert_eq!(report_for(&a)[3].recent, Some(3.0));
+    }
+
+    #[test]
+    fn blind_edits_only_unread_files_and_write_excluded() {
+        let b = [
+            tool("1", "Read", r#"{"file_path":"/a"}"#),
+            tool("2", "Edit", r#"{"file_path":"/a"}"#),
+            tool("3", "Edit", r#"{"file_path":"/never"}"#),
+            tool("4", "Write", r#"{"file_path":"/new"}"#),
+        ]
+        .join(",");
+        let a = feed(&[asst(T, "s", "m", "x", &b)]);
+        assert_eq!((a.edits, a.edit_checked, a.blind_edits), (3, 2, 1));
+        // read in a different session does not count
+        let a = feed(&[asst(T, "s1", "m1", "x", &tool("1", "Read", r#"{"file_path":"/a"}"#)), asst(T, "s2", "m2", "x", &tool("2", "Edit", r#"{"file_path":"/a"}"#))]);
+        assert_eq!(a.blind_edits, 1);
+    }
+
+    #[test]
+    fn retry_loop_needs_three_identical_in_a_row_and_counts_once() {
+        let same = |i: &str| tool(i, "Bash", r#"{"command":"x"}"#);
+        let other = tool("o", "Bash", r#"{"command":"y"}"#);
+        let two = [same("1"), same("2"), other.clone()].join(",");
+        assert_eq!(feed(&[asst(T, "s", "m", "x", &two)]).retry_loops, 0);
+        let five = [same("1"), same("2"), same("3"), same("4"), same("5"), other, same("6"), same("7"), same("8")].join(",");
+        let a = feed(&[asst(T, "s", "m", "x", &five)]);
+        assert_eq!((a.retry_loops, a.tool_calls), (2, 9));
+    }
+
+    #[test]
+    fn turns_exclude_tool_results_and_sidechains() {
+        let u = |c: &str, side: bool| format!(r#"{{"type":"user","timestamp":"{T}","sessionId":"s","isSidechain":{side},"message":{{"content":{c}}}}}"#);
+        let a = feed(&[u(r#""hi""#, false), u(r#"[{"type":"text","text":"x"}]"#, false), u(r#"[{"type":"tool_result","content":"x"}]"#, false), u(r#""hi""#, true)]);
+        assert_eq!((a.turns, a.sessions.len()), (2, 1));
+    }
+
+    #[test]
+    fn verdicts_and_min_samples() {
+        let m = |a, b, n| Metric { name: "t", unit: "", recent: a, base: b, n_recent: n, n_base: n, min_n: 30, rel: 0.1, note: "" };
+        assert_eq!(m(Some(1.5), Some(1.0), 50).verdict(true), "up");
+        assert_eq!(m(Some(0.5), Some(1.0), 50).verdict(true), "down");
+        assert_eq!(m(Some(1.05), Some(1.0), 50).verdict(true), "flat");
+        assert_eq!(m(Some(1.5), Some(1.0), 5).verdict(true), "too few samples");
+        assert_eq!(m(None, None, 0).verdict(true), "unavailable");
+        assert_eq!(m(None, Some(1.0), 50).verdict(true), "unavailable");
+        assert_eq!(m(Some(1.5), Some(1.0), 50).verdict(false), "no verdict");
+    }
+
+    #[test]
+    fn model_shift_is_total_variation() {
+        let mk = |a: u64, b: u64| Agg { models: [("a".to_string(), a), ("b".to_string(), b)].into(), ..Default::default() };
+        assert_eq!(model_shift(&mk(10, 0), &mk(0, 10)), Some(1.0));
+        assert_eq!(model_shift(&mk(5, 5), &mk(50, 50)), Some(0.0));
+        assert_eq!(model_shift(&mk(5, 5), &Agg::default()), None);
+    }
+}

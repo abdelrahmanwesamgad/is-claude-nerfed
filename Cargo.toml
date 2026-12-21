@@ -1,0 +1,17 @@
+[package]
+name = "is-claude-nerfed"
+version = "0.1.0"
+edition = "2021"
+description = "Local, zero-token, read-only CLI that compares your recent Claude Code sessions with your own earlier ones, using only counts from ~/.claude/projects logs"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
