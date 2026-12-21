@@ -2,7 +2,7 @@
 
 Compares your last 7 days of Claude Code sessions with the 30 days before, using only your own local session logs (`~/.claude/projects/**/*.jsonl`). It prints a verdict card per metric (up, down, flat) with the real numbers and sample sizes. One Rust binary, one dependency (`serde_json`), no network code.
 
-Status: v0.1, tested on macOS only, against the log schema of one Claude Code install (Dec 2026). Not published anywhere; build from source.
+Status: v0.1, tests run on macOS and Linux, against the log schema of one Claude Code install (Dec 2026). Not on crates.io; build from source.
 
 ## Run
 
