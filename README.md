@@ -12,6 +12,14 @@ cargo install --locked --git https://github.com/abdelrahmanwesamgad/is-claude-ne
 
 Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
 
+Without Rust, download the release binary (macOS, or Linux on x86_64) and check it against its published checksum:
+
+```bash
+t=$(uname -m | sed s/arm64/aarch64/)-$([ "$(uname)" = Darwin ] && echo apple-darwin || echo unknown-linux-musl)
+curl -fsSL --remote-name-all https://github.com/abdelrahmanwesamgad/is-claude-nerfed/releases/latest/download/is-claude-nerfed-$t.tar.gz{,.sha256}
+shasum -a 256 -c is-claude-nerfed-$t.tar.gz.sha256 && tar -xzf is-claude-nerfed-$t.tar.gz && ./is-claude-nerfed --version
+```
+
 ## Run
 
 ```console
