@@ -4,6 +4,14 @@ Compares your last 7 days of Claude Code sessions with the 30 days before, using
 
 Status: v0.1, tests run on macOS and Linux, against the log schema of one Claude Code install (Dec 2026). Not on crates.io; build from source.
 
+## Install
+
+```bash
+cargo install --locked --git https://github.com/abdelrahmanwesamgad/is-claude-nerfed
+```
+
+Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
+
 ## Run
 
 ```console
@@ -52,13 +60,7 @@ Verdict rule: "flat" if the change is within a fixed threshold (10% to 25% relat
 - Sub-agent logs are included in tool counts and judged against their own reads.
 - Codex logs, Windows paths and other log layouts are not supported. The pre-filter and schema are specific to Claude Code's current JSONL; unknown record types are ignored, but a changed schema can silently give zeros.
 
-## Install from source
-
-```console
-$ git clone <this folder>   # or copy it
-$ cargo build --release
-$ ./target/release/is-claude-nerfed
-```
+## Speed
 
 Runtime is dominated by reading logs, which are parsed on all cores. On the author's 10-core Mac (about 1,300 files, 4.9 GB) a run takes about 4 to 5 s, against 13 to 21 s for the earlier single-threaded loader, measured on a busy machine. Peak memory is higher than before (about 0.6 GB against 0.1 GB).
 
