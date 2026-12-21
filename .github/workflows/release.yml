@@ -23,23 +23,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { targets: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          # one macOS runner builds both: they are scarce and jobs get dropped
+          - { targets: aarch64-apple-darwin x86_64-apple-darwin, os: macos-latest }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      TARGET: ${{ matrix.target }}
+      TARGETS: ${{ matrix.targets }}
       NAME: ${{ github.event.repository.name }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup target add "$TARGET"
-      - run: cargo build --release --locked --target "$TARGET"
       - run: |
-          tar -czf "$NAME-$TARGET.tar.gz" -C "target/$TARGET/release" "$NAME"
-          shasum -a 256 "$NAME-$TARGET.tar.gz" > "$NAME-$TARGET.tar.gz.sha256"
-      - run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$NAME-$TARGET.tar.gz" "$NAME-$TARGET.tar.gz.sha256"
+          for t in $TARGETS; do
+            rustup target add "$t"
+            cargo build --release --locked --target "$t"
+            tar -czf "$NAME-$t.tar.gz" -C "target/$t/release" "$NAME"
+            shasum -a 256 "$NAME-$t.tar.gz" > "$NAME-$t.tar.gz.sha256"
+          done
+      - run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$NAME"-*.tar.gz "$NAME"-*.tar.gz.sha256
         env:
           GH_TOKEN: ${{ github.token }}
