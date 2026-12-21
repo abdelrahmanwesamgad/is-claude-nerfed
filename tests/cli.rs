@@ -83,3 +83,69 @@ fn missing_dir_fails_cleanly_and_nothing_is_written() {
     assert_eq!(o.status.code(), Some(2));
     assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
 }
+
+fn card(d: &Path, path: &Path, extra: &[&str]) -> Output {
+    let mut a = vec!["--card", path.to_str().unwrap()];
+    a.extend(extra);
+    run(d, &a)
+}
+
+#[test]
+fn card_has_verdicts_caveat_and_no_private_text() {
+    let d = fixture(25, 40);
+    let out = tempdir().unwrap();
+    let p = out.path().join("c.svg");
+    assert!(card(d.path(), &p, &[]).status.success());
+    let svg = fs::read_to_string(&p).unwrap();
+    for want in ["is-claude-nerfed", ">down<", ">changed<", "different task mix", "25 sessions", "40 sessions", "model-new 100%"] {
+        assert!(svg.contains(want), "missing {want}: {svg}");
+    }
+    for private in ["SECRET PROMPT", "secret-0", "proj-private-name", "/private", d.path().to_str().unwrap()] {
+        assert!(!svg.contains(private), "leaked {private}");
+    }
+}
+
+#[test]
+fn card_with_too_few_sessions_shows_no_verdicts() {
+    let d = fixture(5, 30);
+    let out = tempdir().unwrap();
+    let p = out.path().join("c.svg");
+    assert!(card(d.path(), &p, &[]).status.success());
+    let svg = fs::read_to_string(&p).unwrap();
+    assert!(svg.contains("no verdicts"), "{svg}");
+    for v in [">up<", ">down<", ">flat<", ">changed<", ">change<"] {
+        assert!(!svg.contains(v), "verdict {v}: {svg}");
+    }
+}
+
+#[test]
+fn card_refuses_to_overwrite_without_force() {
+    let d = fixture(1, 1);
+    let out = tempdir().unwrap();
+    let p = out.path().join("c.svg");
+    fs::write(&p, "keep").unwrap();
+    assert_eq!(card(d.path(), &p, &[]).status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&p).unwrap(), "keep");
+    assert!(card(d.path(), &p, &["--force"]).status.success());
+    assert!(fs::read_to_string(&p).unwrap().starts_with("<svg"));
+    assert_eq!(run(d.path(), &["--card"]).status.code(), Some(2));
+}
+
+/// Threaded loading must keep file order: a record duplicated across files counts for the first file only.
+#[test]
+fn many_files_load_deterministically_with_cross_file_duplicates() {
+    let d = fixture(40, 60);
+    let dup = fs::read_to_string(d.path().join("proj-private-name/0.jsonl")).unwrap();
+    for i in 0..30 {
+        fs::write(d.path().join(format!("proj-private-name/dup{i}.jsonl")), &dup).unwrap();
+    }
+    let st = is_claude_nerfed::load(d.path()).unwrap();
+    let mut one = is_claude_nerfed::State::default();
+    for f in is_claude_nerfed::jsonl_files(d.path()) {
+        one.scope += 1;
+        fs::read_to_string(f).unwrap().lines().for_each(|l| one.ingest(l));
+    }
+    let t = is_claude_nerfed::parse_day(TODAY).unwrap();
+    assert_eq!(is_claude_nerfed::report(&st, t).to_json(&st), is_claude_nerfed::report(&one, t).to_json(&one));
+    assert_eq!((st.lines, st.bad_lines), (one.lines, one.bad_lines));
+}

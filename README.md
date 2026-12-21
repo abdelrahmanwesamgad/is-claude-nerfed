@@ -11,9 +11,18 @@ $ is-claude-nerfed                       # reads ~/.claude/projects
 $ is-claude-nerfed --json                # same data, machine-readable, plus per-day counts
 $ is-claude-nerfed --projects-dir DIR    # other log location (used by the tests)
 $ is-claude-nerfed --today 2026-12-22    # end of the recent window (default: today, UTC)
+$ is-claude-nerfed --card card.svg       # also write a shareable SVG card (--force to overwrite)
 ```
 
-Read-only: it opens log files for reading and writes only to stdout. It prints counts and ratios, never message text, prompts or file paths (paths are hashed in memory to match Reads with Edits).
+Log files are only opened for reading. Output goes to stdout and stderr, with one exception: `--card FILE.svg` writes that one file, and refuses to overwrite an existing one unless `--force` is given. The output is counts, ratios and model ids, never message text, prompts or file paths (paths are hashed in memory to match Reads with Edits).
+
+## Summary card
+
+`--card` writes a 1200x630 SVG with the date windows, session counts, five metrics (recent vs baseline, up/down/flat), model mix and the task-mix caveat. With fewer than 20 sessions in either window it says so and shows no verdicts. It holds aggregates only, but look at it before you share it: session counts and model ids are about you.
+
+This card is **example data** from synthetic logs, not anyone's real numbers:
+
+![Example card made from synthetic data](docs/example-card.svg)
 
 ## What it measures
 
@@ -51,7 +60,7 @@ $ cargo build --release
 $ ./target/release/is-claude-nerfed
 ```
 
-Runtime is dominated by reading logs: about 40 s cold for roughly 1,300 files on the author's Mac.
+Runtime is dominated by reading logs, which are parsed on all cores. On the author's 10-core Mac (about 1,300 files, 4.9 GB) a run takes about 4 to 5 s, against 13 to 21 s for the earlier single-threaded loader, measured on a busy machine. Peak memory is higher than before (about 0.6 GB against 0.1 GB).
 
 ## Tests
 

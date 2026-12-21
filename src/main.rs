@@ -1,26 +1,32 @@
 use is_claude_nerfed::*;
+use std::io::Write;
 use std::path::PathBuf;
 
 const HELP: &str = "is-claude-nerfed: compare your last 7 days of Claude Code sessions with the previous 30, from local logs only
 
 USAGE: is-claude-nerfed [--projects-dir DIR] [--json] [--today YYYY-MM-DD]
+                        [--card FILE.svg [--force]]
 
   --projects-dir DIR   logs location (default ~/.claude/projects)
   --json               machine-readable output
   --today DATE         end of the recent window (default: today, UTC)
+  --card FILE.svg      also write a shareable summary card (aggregates only)
+  --force              let --card overwrite an existing file
 
-Read-only. No network. Prints counts and ratios only, never message text or paths.";
-
-fn fmt(v: Option<f64>) -> String {
-    v.map_or("-".into(), |x| if x.abs() >= 100.0 { format!("{x:.0}") } else { format!("{x:.2}") })
-}
+Writes nothing except the --card file. No network. Prints counts and ratios only, never message text or paths.";
 
 fn main() {
     let (mut dir, mut json, mut today) = (None, false, None);
+    let (mut card, mut force) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--json" => json = true,
+            "--force" => force = true,
+            "--card" => match args.next().filter(|p| !p.starts_with("--")) {
+                Some(p) => card = Some(PathBuf::from(p)),
+                None => return fail("--card needs a file path"),
+            },
             "--projects-dir" => dir = args.next().map(PathBuf::from),
             "--today" => today = args.next().and_then(|s| parse_day(&s)),
             "-h" | "--help" => return println!("{HELP}"),
@@ -37,6 +43,20 @@ fn main() {
         Err(e) => return fail(&format!("cannot read {}: {e}", dir.display())),
     };
     let r = report(&st, today);
+    if let Some(p) = card {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true);
+        if force {
+            o.create(true).truncate(true);
+        } else {
+            o.create_new(true);
+        }
+        match o.open(&p).and_then(|mut f| f.write_all(r.to_svg().as_bytes())) {
+            Ok(()) => eprintln!("card written to {}", p.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return fail(&format!("{} exists; pass --force to overwrite", p.display())),
+            Err(e) => return fail(&format!("cannot write {}: {e}", p.display())),
+        }
+    }
     if json {
         return println!("{}", serde_json::to_string_pretty(&r.to_json(&st)).unwrap());
     }
@@ -53,12 +73,7 @@ fn main() {
         println!("{:<27}{:>9}{:>10}   {:<16}({}/{})", m.name, fmt(m.recent), fmt(m.base), m.verdict(r.allowed), m.n_recent, m.n_base);
         println!("  {}{}{}", m.unit, if m.note.is_empty() { "" } else { "; " }, m.note);
     }
-    let top = |a: &Agg| {
-        let t: u64 = a.models.values().sum();
-        let mut v: Vec<_> = a.models.iter().collect();
-        v.sort_by(|x, y| y.1.cmp(x.1));
-        v.iter().take(3).map(|(k, n)| format!("{k} {:.0}%", **n as f64 * 100.0 / t as f64)).collect::<Vec<_>>().join(", ")
-    };
+    let top = |a: &Agg| top_models(a).iter().map(|(k, p)| format!("{k} {p:.0}%")).collect::<Vec<_>>().join(", ");
     println!("{:<27}{:>9}   {}", "model mix shift", r.shift.map_or("-".into(), |s| format!("{:.0} pp", s * 100.0)), r.model_verdict());
     println!("  recent:   {}\n  baseline: {}", top(&r.recent), top(&r.base));
     if r.recent.think_blocks > 0 && r.recent.think_visible == 0 {

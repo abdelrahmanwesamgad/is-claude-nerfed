@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" font-family="Helvetica, Arial, sans-serif">
+<rect width="1200" height="630" fill="#17151f"/><rect width="1200" height="8" fill="#f0a35e"/>
+<text x="40" y="68" font-size="40" fill="#f2f0f7" text-anchor="start">is-claude-nerfed</text>
+<text x="1160" y="68" font-size="20" fill="#a09daf" text-anchor="end">my own Claude Code logs: behavior proxies, not proof</text>
+<text x="40" y="112" font-size="20" fill="#a09daf" text-anchor="start">recent 2026-12-16 to 2026-12-22: 34 sessions</text>
+<text x="40" y="140" font-size="20" fill="#a09daf" text-anchor="start">baseline 2026-11-16 to 2026-12-15: 110 sessions</text>
+<text x="40" y="190" font-size="17" fill="#a09daf" text-anchor="start">metric</text>
+<text x="700" y="190" font-size="17" fill="#a09daf" text-anchor="end">recent</text>
+<text x="880" y="190" font-size="17" fill="#a09daf" text-anchor="end">baseline</text>
+<text x="1160" y="190" font-size="17" fill="#a09daf" text-anchor="end">change</text>
+<text x="40" y="232" font-size="24" fill="#f2f0f7" text-anchor="start">thinking text visible (share)</text>
+<text x="700" y="232" font-size="24" fill="#f2f0f7" text-anchor="end">0.20</text>
+<text x="880" y="232" font-size="24" fill="#a09daf" text-anchor="end">0.20</text>
+<text x="1160" y="232" font-size="24" fill="#a09daf" text-anchor="end">flat</text>
+<text x="40" y="278" font-size="24" fill="#f2f0f7" text-anchor="start">thinking signature length (proxy)</text>
+<text x="700" y="278" font-size="24" fill="#f2f0f7" text-anchor="end">318</text>
+<text x="880" y="278" font-size="24" fill="#a09daf" text-anchor="end">1476</text>
+<text x="1160" y="278" font-size="24" fill="#b79cff" text-anchor="end">down</text>
+<text x="40" y="324" font-size="24" fill="#f2f0f7" text-anchor="start">reads and searches per edit</text>
+<text x="700" y="324" font-size="24" fill="#f2f0f7" text-anchor="end">1.16</text>
+<text x="880" y="324" font-size="24" fill="#a09daf" text-anchor="end">2.12</text>
+<text x="1160" y="324" font-size="24" fill="#b79cff" text-anchor="end">down</text>
+<text x="40" y="370" font-size="24" fill="#f2f0f7" text-anchor="start">blind-edit rate</text>
+<text x="700" y="370" font-size="24" fill="#f2f0f7" text-anchor="end">0.25</text>
+<text x="880" y="370" font-size="24" fill="#a09daf" text-anchor="end">0.12</text>
+<text x="1160" y="370" font-size="24" fill="#f0a35e" text-anchor="end">up</text>
+<text x="40" y="416" font-size="24" fill="#f2f0f7" text-anchor="start">retry loops per 100 tool calls</text>
+<text x="700" y="416" font-size="24" fill="#f2f0f7" text-anchor="end">12.42</text>
+<text x="880" y="416" font-size="24" fill="#a09daf" text-anchor="end">8.65</text>
+<text x="1160" y="416" font-size="24" fill="#f0a35e" text-anchor="end">up</text>
+<text x="40" y="474" font-size="17" fill="#a09daf" text-anchor="start">model mix (share of assistant messages)</text>
+<text x="1160" y="474" font-size="20" fill="#f0a35e" text-anchor="end">changed</text>
+<text x="40" y="504" font-size="20" fill="#f2f0f7" text-anchor="start">recent: example-model-b 79%, example-model-a 21%</text>
+<text x="40" y="532" font-size="20" fill="#f2f0f7" text-anchor="start">baseline: example-model-a 75%, example-model-b 25%</text>
+<text x="40" y="580" font-size="15" fill="#a09daf" text-anchor="start">Caveat: a change here can come from a different task mix, not only from a model change.</text>
+<text x="40" y="604" font-size="15" fill="#a09daf" text-anchor="start">These are proxies from your own logs, not a benchmark.</text>
+<text x="1160" y="126" font-size="22" fill="#f0a35e" text-anchor="end">EXAMPLE DATA (synthetic)</text>
+</svg>

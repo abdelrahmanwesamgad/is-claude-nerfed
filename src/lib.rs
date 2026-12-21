@@ -107,12 +107,15 @@ pub struct State {
 impl State {
     /// Feed one JSONL line. Unknown record types are ignored.
     pub fn ingest(&mut self, line: &str) {
-        // cheap pre-filter: skip the many large record types we do not use
-        if !line.contains("\"type\":\"assistant\"") && !line.contains("\"type\":\"user\"") {
-            return;
+        if let Some(v) = parse_line(line) {
+            self.apply(v);
         }
+    }
+
+    /// Order matters (first copy of a duplicated record wins), so this stays on one thread.
+    fn apply(&mut self, v: Option<Value>) {
         self.lines += 1;
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+        let Some(v) = v else {
             self.bad_lines += 1;
             return;
         };
@@ -217,6 +220,32 @@ impl State {
     }
 }
 
+/// The thread-safe half of `ingest`: None = not a record we use, Some(None) = bad JSON.
+fn parse_line(line: &str) -> Option<Option<Value>> {
+    // cheap pre-filter: skip the many large record types we do not use
+    if !line.contains("\"type\":\"assistant\"") && !line.contains("\"type\":\"user\"") {
+        return None;
+    }
+    Some(serde_json::from_str(line).ok())
+}
+
+fn parse_file(f: &Path) -> Vec<Option<Value>> {
+    use std::io::BufRead;
+    let mut out = vec![];
+    let Ok(file) = std::fs::File::open(f) else { return out };
+    let mut r = std::io::BufReader::with_capacity(1 << 18, file);
+    let mut buf = vec![];
+    while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+        // from_utf8 first: far faster than from_utf8_lossy on the (normal) valid lines
+        out.extend(match std::str::from_utf8(&buf) {
+            Ok(s) => parse_line(s),
+            Err(_) => parse_line(&String::from_utf8_lossy(&buf)),
+        });
+        buf.clear();
+    }
+    out
+}
+
 pub fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut stack = vec![dir.to_path_buf()];
@@ -235,16 +264,33 @@ pub fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 pub fn load(dir: &Path) -> std::io::Result<State> {
-    use std::io::BufRead;
     std::fs::read_dir(dir)?;
     let mut st = State::default();
-    for f in jsonl_files(dir) {
-        let Ok(file) = std::fs::File::open(&f) else { continue };
-        st.scope = h(&f);
-        for line in std::io::BufReader::new(file).split(b'\n').flatten() {
-            st.ingest(&String::from_utf8_lossy(&line));
+    let files = jsonl_files(dir);
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|s| {
+        // worker w parses files w, w+n, ...; bounded channels read round-robin keep file order and cap memory
+        let rxs: Vec<_> = (0..n)
+            .map(|w| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let files = &files;
+                s.spawn(move || {
+                    for f in files.iter().skip(w).step_by(n) {
+                        if tx.send(parse_file(f)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                rx
+            })
+            .collect();
+        for (i, f) in files.iter().enumerate() {
+            st.scope = h(f);
+            // a closed channel means that worker panicked; scope re-raises it on exit
+            let Ok(records) = rxs[i % n].recv() else { break };
+            records.into_iter().for_each(|v| st.apply(v));
         }
-    }
+    });
     Ok(st)
 }
 
@@ -318,6 +364,18 @@ pub fn model_shift(r: &Agg, b: &Agg) -> Option<f64> {
     Some(s / 2.0)
 }
 
+pub fn fmt(v: Option<f64>) -> String {
+    v.map_or("-".into(), |x| if x.abs() >= 100.0 { format!("{x:.0}") } else { format!("{x:.2}") })
+}
+
+/// The three most used models with their message share.
+pub fn top_models(a: &Agg) -> Vec<(&str, f64)> {
+    let t: u64 = a.models.values().sum();
+    let mut v: Vec<_> = a.models.iter().collect();
+    v.sort_by(|x, y| y.1.cmp(x.1));
+    v.iter().take(3).map(|(k, n)| (k.as_str(), **n as f64 * 100.0 / t as f64)).collect()
+}
+
 pub struct Report {
     pub today: i64,
     pub recent: Agg,
@@ -369,6 +427,92 @@ impl Report {
 }
 
 pub const CAVEAT: &str = "Caveat: a change here can come from a different task mix, not only from a model change. These are proxies from your own logs, not a benchmark.";
+
+fn xml(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+        .map(|c| match c {
+            '&' => "&amp;".into(),
+            '<' => "&lt;".into(),
+            '>' => "&gt;".into(),
+            '"' => "&quot;".into(),
+            '\'' => "&apos;".into(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+impl Report {
+    /// Shareable 1200x630 SVG. Aggregates only: the one log-derived string is the model id.
+    pub fn to_svg(&self) -> String {
+        const DIM: &str = "#a09daf";
+        const FG: &str = "#f2f0f7";
+        let mut o = String::from(concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" font-family="Helvetica, Arial, sans-serif">"##,
+            "\n",
+            r##"<rect width="1200" height="630" fill="#17151f"/><rect width="1200" height="8" fill="#f0a35e"/>"##,
+            "\n"
+        ));
+        let mut text = |x: u32, y: u32, size: u32, fill: &str, anchor: &str, s: &str| {
+            o += &format!("<text x=\"{x}\" y=\"{y}\" font-size=\"{size}\" fill=\"{fill}\" text-anchor=\"{anchor}\">{}</text>\n", xml(s));
+        };
+        text(40, 68, 40, FG, "start", "is-claude-nerfed");
+        text(1160, 68, 20, DIM, "end", "my own Claude Code logs: behavior proxies, not proof");
+        let day = |d| fmt_day(self.today - d);
+        text(40, 112, 20, DIM, "start", &format!("recent {} to {}: {} sessions", day(6), day(0), self.recent.sessions.len()));
+        text(40, 140, 20, DIM, "start", &format!("baseline {} to {}: {} sessions", day(36), day(7), self.base.sessions.len()));
+        if !self.allowed {
+            text(1160, 126, 22, "#f0a35e", "end", &format!("Too few sessions (need {MIN_SESSIONS}+ per window): no verdicts"));
+        }
+        let color = |v: &str| match v {
+            "up" | "changed" => "#f0a35e",
+            "down" => "#b79cff",
+            _ => DIM,
+        };
+        text(40, 190, 17, DIM, "start", "metric");
+        text(700, 190, 17, DIM, "end", "recent");
+        text(880, 190, 17, DIM, "end", "baseline");
+        if self.allowed {
+            text(1160, 190, 17, DIM, "end", "change");
+        }
+        let rows = [
+            ("thinking text visible", "thinking text visible (share)"),
+            ("thinking signature length", "thinking signature length (proxy)"),
+            ("read-before-edit", "reads and searches per edit"),
+            ("blind-edit rate", "blind-edit rate"),
+            ("retry loops", "retry loops per 100 tool calls"),
+        ];
+        let mut y = 232;
+        for (name, label) in rows {
+            let Some(m) = self.metrics.iter().find(|m| m.name == name) else { continue };
+            text(40, y, 24, FG, "start", label);
+            text(700, y, 24, FG, "end", &fmt(m.recent));
+            text(880, y, 24, DIM, "end", &fmt(m.base));
+            if self.allowed {
+                let v = m.verdict(true);
+                text(1160, y, 24, color(v), "end", v);
+            }
+            y += 46;
+        }
+        text(40, 474, 17, DIM, "start", "model mix (share of assistant messages)");
+        if self.allowed {
+            let v = self.model_verdict();
+            text(1160, 474, 20, color(v), "end", v);
+        }
+        for (y, label, a) in [(504, "recent", &self.recent), (532, "baseline", &self.base)] {
+            let mix: Vec<String> = top_models(a)
+                .iter()
+                // ids can be ARNs or paths on some providers: keep the last segment only
+                .map(|(k, p)| format!("{} {p:.0}%", k.rsplit('/').next().unwrap_or(k).chars().take(32).collect::<String>()))
+                .collect();
+            text(40, y, 20, FG, "start", &format!("{label}: {}", if mix.is_empty() { "no data".into() } else { mix.join(", ") }));
+        }
+        let (one, two) = CAVEAT.split_at(CAVEAT.find(" These").unwrap_or(CAVEAT.len()));
+        text(40, 580, 15, DIM, "start", one);
+        text(40, 604, 15, DIM, "start", two.trim_start());
+        o + "</svg>\n"
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -483,6 +627,15 @@ mod tests {
         assert_eq!(m(None, None, 0).verdict(true), "unavailable");
         assert_eq!(m(None, Some(1.0), 50).verdict(true), "unavailable");
         assert_eq!(m(Some(1.5), Some(1.0), 50).verdict(false), "no verdict");
+    }
+
+    #[test]
+    fn card_escapes_and_trims_model_ids() {
+        let mut st = State::default();
+        st.ingest(&asst(T, "s", "m1", r#"arn:x/<a&\"b'>\u0001"#, ""));
+        let svg = report(&st, parse_day(T).unwrap()).to_svg();
+        assert!(svg.contains("&lt;a&amp;&quot;b&apos;&gt; 100%"), "{svg}");
+        assert!(!svg.contains("arn:") && !svg.contains('\u{1}') && !svg.contains("<a"));
     }
 
     #[test]
