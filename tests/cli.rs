@@ -141,11 +141,58 @@ fn many_files_load_deterministically_with_cross_file_duplicates() {
     }
     let st = is_claude_nerfed::load(d.path()).unwrap();
     let mut one = is_claude_nerfed::State::default();
-    for f in is_claude_nerfed::jsonl_files(d.path()) {
+    for f in is_claude_nerfed::jsonl_files(d.path()).0 {
         one.scope += 1;
+        one.files += 1;
         fs::read_to_string(f).unwrap().lines().for_each(|l| one.ingest(l));
     }
     let t = is_claude_nerfed::parse_day(TODAY).unwrap();
     assert_eq!(is_claude_nerfed::report(&st, t).to_json(&st), is_claude_nerfed::report(&one, t).to_json(&one));
     assert_eq!((st.lines, st.bad_lines), (one.lines, one.bad_lines));
+}
+
+#[test]
+fn bad_arguments_are_errors_not_defaults() {
+    let d = fixture(1, 0);
+    let dir = d.path().to_str().unwrap();
+    for args in [&["--today", "banana"][..], &["--today", "2026-02-30"], &["--today"], &["--today", "2026-12-22x"], &["--projects-dir"], &["--projects-dir", "--json"]] {
+        let o = Command::new(EXE).args(["--projects-dir", dir]).args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn model_id_cannot_send_terminal_escapes() {
+    let d = tempdir().unwrap();
+    session(d.path(), 1, "2026-12-20", r"x\u001b[31mRED", 1);
+    let out = run(d.path(), &[]).stdout;
+    assert!(!out.contains(&0x1b));
+    assert!(String::from_utf8_lossy(&out).contains("x?[31mRED"));
+}
+
+#[cfg(unix)]
+#[test]
+fn link_loops_end_and_count_each_file_once() {
+    let d = fixture(3, 0);
+    for l in ["l1", "l2", "proj-private-name/l3"] {
+        std::os::unix::fs::symlink(d.path(), d.path().join(l)).unwrap();
+    }
+    let out = String::from_utf8(run(d.path(), &[]).stdout).unwrap();
+    assert!(out.contains("logs: 3 files"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unread_files_and_broken_lines_are_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = fixture(3, 0);
+    let p = d.path().join("proj-private-name");
+    fs::write(p.join("x.jsonl"), "{\"type\":\"user\" broken\n").unwrap();
+    fs::set_permissions(p.join("1.jsonl"), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(p.join("1.jsonl")).is_ok() {
+        return; // root reads everything
+    }
+    let out = String::from_utf8(run(d.path(), &[]).stdout).unwrap();
+    assert!(out.contains("NOT COUNTED: 1 files or folders that could not be read, 1 broken lines"), "{out}");
 }

@@ -40,7 +40,9 @@ pub fn parse_day(s: &str) -> Option<i64> {
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    Some(days_from_civil(s.get(0..4)?.parse().ok()?, s.get(5..7)?.parse().ok()?, s.get(8..10)?.parse().ok()?))
+    let (y, m, d) = (s.get(0..4)?.parse().ok()?, s.get(5..7)?.parse().ok()?, s.get(8..10)?.parse().ok()?);
+    let day = days_from_civil(y, m, d);
+    (civil_from_days(day) == (y, m, d)).then_some(day) // rejects 2026-02-30 and the like
 }
 
 pub fn fmt_day(d: i64) -> String {
@@ -99,6 +101,9 @@ pub struct State {
     seen: HashSet<u64>,
     pub lines: u64,
     pub bad_lines: u64,
+    pub files: usize,
+    /// Files and directories that could not be (fully) read.
+    pub unreadable: usize,
     /// Per-file scope: read/retry tracking is per (file, session) so a sub-agent's edits
     /// are judged against its own reads, not the parent's.
     pub scope: u64,
@@ -154,7 +159,9 @@ impl State {
         let mut agg = Agg::default();
         agg.sessions.insert(sid);
         if new_msg {
-            *agg.models.entry(model.to_owned()).or_default() += 1;
+            // logs are untrusted: no terminal escape sequences through a model id
+            let model = model.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+            *agg.models.entry(model).or_default() += 1;
         }
         for b in msg["content"].as_array().into_iter().flatten() {
             match b["type"].as_str() {
@@ -229,13 +236,19 @@ fn parse_line(line: &str) -> Option<Option<Value>> {
     Some(serde_json::from_str(line).ok())
 }
 
-fn parse_file(f: &Path) -> Vec<Option<Value>> {
+/// The records, and whether the file was read to its end.
+fn parse_file(f: &Path) -> (Vec<Option<Value>>, bool) {
     use std::io::BufRead;
     let mut out = vec![];
-    let Ok(file) = std::fs::File::open(f) else { return out };
+    let Ok(file) = std::fs::File::open(f) else { return (out, false) };
     let mut r = std::io::BufReader::with_capacity(1 << 18, file);
     let mut buf = vec![];
-    while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+    loop {
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) => return (out, true),
+            Ok(_) => {}
+            Err(_) => return (out, false),
+        }
         // from_utf8 first: far faster than from_utf8_lossy on the (normal) valid lines
         out.extend(match std::str::from_utf8(&buf) {
             Ok(s) => parse_line(s),
@@ -243,14 +256,23 @@ fn parse_file(f: &Path) -> Vec<Option<Value>> {
         });
         buf.clear();
     }
-    out
 }
 
-pub fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![];
+/// All log files under `dir`, and how many directories could not be listed.
+pub fn jsonl_files(dir: &Path) -> (Vec<PathBuf>, usize) {
+    let (mut out, mut unreadable) = (vec![], 0);
     let mut stack = vec![dir.to_path_buf()];
+    let mut visited = HashSet::new();
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+        // symlinks are followed, so list each real directory once or a link loop never ends
+        if !visited.insert(d.canonicalize().unwrap_or_else(|_| d.clone())) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            unreadable += 1;
+            continue;
+        };
+        for e in entries.flatten() {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);
@@ -260,13 +282,13 @@ pub fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out.sort();
-    out
+    (out, unreadable)
 }
 
 pub fn load(dir: &Path) -> std::io::Result<State> {
     std::fs::read_dir(dir)?;
-    let mut st = State::default();
-    let files = jsonl_files(dir);
+    let (files, unreadable) = jsonl_files(dir);
+    let mut st = State { files: files.len(), unreadable, ..State::default() };
     let n = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|s| {
         // worker w parses files w, w+n, ...; bounded channels read round-robin keep file order and cap memory
@@ -287,7 +309,8 @@ pub fn load(dir: &Path) -> std::io::Result<State> {
         for (i, f) in files.iter().enumerate() {
             st.scope = h(f);
             // a closed channel means that worker panicked; scope re-raises it on exit
-            let Ok(records) = rxs[i % n].recv() else { break };
+            let Ok((records, complete)) = rxs[i % n].recv() else { break };
+            st.unreadable += !complete as usize;
             records.into_iter().for_each(|v| st.apply(v));
         }
     });
@@ -418,6 +441,7 @@ impl Report {
             "recent_window": [fmt_day(self.today - 6), fmt_day(self.today)],
             "baseline_window": [fmt_day(self.today - 36), fmt_day(self.today - 7)],
             "sessions": {"recent": self.recent.sessions.len(), "baseline": self.base.sessions.len(), "minimum_per_window": MIN_SESSIONS},
+            "logs": {"files": st.files, "unreadable": st.unreadable, "broken_lines": st.bad_lines},
             "verdicts_allowed": self.allowed,
             "model_mix": {"recent": shares(&self.recent), "baseline": shares(&self.base), "shift": self.shift, "verdict": self.model_verdict()},
             "metrics": ms, "days": days,
@@ -634,7 +658,7 @@ mod tests {
         let mut st = State::default();
         st.ingest(&asst(T, "s", "m1", r#"arn:x/<a&\"b'>\u0001"#, ""));
         let svg = report(&st, parse_day(T).unwrap()).to_svg();
-        assert!(svg.contains("&lt;a&amp;&quot;b&apos;&gt; 100%"), "{svg}");
+        assert!(svg.contains("&lt;a&amp;&quot;b&apos;&gt;? 100%"), "{svg}");
         assert!(!svg.contains("arn:") && !svg.contains('\u{1}') && !svg.contains("<a"));
     }
 

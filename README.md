@@ -24,6 +24,8 @@ $ is-claude-nerfed --card card.svg       # also write a shareable SVG card (--fo
 
 Log files are only opened for reading. Output goes to stdout and stderr, with one exception: `--card FILE.svg` writes that one file, and refuses to overwrite an existing one unless `--force` is given. The output is counts, ratios and model ids, never message text, prompts or file paths (paths are hashed in memory to match Reads with Edits).
 
+Files or folders that cannot be read and broken log lines are counted and shown, never skipped silently.
+
 ## Summary card
 
 `--card` writes a 1200x630 SVG with the date windows, session counts, five metrics (recent vs baseline, up/down/flat), model mix and the task-mix caveat. With fewer than 20 sessions in either window it says so and shows no verdicts. It holds aggregates only, but look at it before you share it: session counts and model ids are about you.

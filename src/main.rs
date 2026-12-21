@@ -2,6 +2,10 @@ use is_claude_nerfed::*;
 use std::io::Write;
 use std::path::PathBuf;
 
+// std's print macros panic when the reader is gone (`| head`); losing the rest of the text is fine, crashing is not.
+macro_rules! println { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($t)*))); }} }
+macro_rules! eprintln { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($t)*))); }} }
+
 const HELP: &str = "is-claude-nerfed: compare your last 7 days of Claude Code sessions with the previous 30, from local logs only
 
 USAGE: is-claude-nerfed [--projects-dir DIR] [--json] [--today YYYY-MM-DD]
@@ -27,8 +31,15 @@ fn main() {
                 Some(p) => card = Some(PathBuf::from(p)),
                 None => return fail("--card needs a file path"),
             },
-            "--projects-dir" => dir = args.next().map(PathBuf::from),
-            "--today" => today = args.next().and_then(|s| parse_day(&s)),
+            "--projects-dir" => match args.next().filter(|p| !p.starts_with("--")) {
+                Some(p) => dir = Some(PathBuf::from(p)),
+                None => return fail("--projects-dir needs a directory"),
+            },
+            "--today" => match args.next().filter(|s| s.len() == 10).and_then(|s| parse_day(&s)) {
+                Some(d) => today = Some(d),
+                None => return fail("--today needs a real date like 2026-12-22"),
+            },
+            "-V" | "--version" => return println!("is-claude-nerfed {}", env!("CARGO_PKG_VERSION")),
             "-h" | "--help" => return println!("{HELP}"),
             _ => return fail(&format!("unknown argument: {a}\n\n{HELP}")),
         }
@@ -64,10 +75,14 @@ fn main() {
     println!("recent   {} .. {} (7 days)", fmt_day(today - 6), fmt_day(today));
     println!("baseline {} .. {} (30 days)", fmt_day(today - 36), fmt_day(today - 7));
     println!("sessions: recent {}, baseline {} (need {MIN_SESSIONS}+ in each window for a verdict)", r.recent.sessions.len(), r.base.sessions.len());
+    println!("logs: {} files", st.files);
+    if st.unreadable + st.bad_lines as usize > 0 {
+        println!("NOT COUNTED: {} files or folders that could not be read, {} broken lines", st.unreadable, st.bad_lines);
+    }
     if !r.allowed {
         println!("NO VERDICT: too few sessions. Numbers below are shown for reference only.");
     }
-    println!();
+    println!("");
     println!("{:<27}{:>9}{:>10}   {:<16}(samples recent/baseline)", "metric", "recent", "baseline", "verdict");
     for m in &r.metrics {
         println!("{:<27}{:>9}{:>10}   {:<16}({}/{})", m.name, fmt(m.recent), fmt(m.base), m.verdict(r.allowed), m.n_recent, m.n_base);
