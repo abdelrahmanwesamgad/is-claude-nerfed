@@ -2,7 +2,7 @@
 //! hashes are kept: no message text, no file paths, no prompts.
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -359,7 +359,7 @@ pub fn model_shift(r: &Agg, b: &Agg) -> Option<f64> {
     if tr == 0 || tb == 0 {
         return None;
     }
-    let keys: HashSet<&String> = r.models.keys().chain(b.models.keys()).collect();
+    let keys: BTreeSet<&String> = r.models.keys().chain(b.models.keys()).collect();
     let s: f64 = keys.iter().map(|k| (*r.models.get(*k).unwrap_or(&0) as f64 / tr as f64 - *b.models.get(*k).unwrap_or(&0) as f64 / tb as f64).abs()).sum();
     Some(s / 2.0)
 }
