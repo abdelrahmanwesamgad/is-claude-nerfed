@@ -10,7 +10,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - run: gh release create "$TAG" --repo "$REPO" --title "$TAG" --generate-notes
+      - run: gh release create "$TAG" --draft --repo "$REPO" --title "$TAG" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -43,5 +43,15 @@ jobs:
             shasum -a 256 "$NAME-$t.tar.gz" > "$NAME-$t.tar.gz.sha256"
           done
       - run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$NAME"-*.tar.gz "$NAME"-*.tar.gz.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+  # stays a draft until every file is up, so releases/latest/download never points at a missing one
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
         env:
           GH_TOKEN: ${{ github.token }}
