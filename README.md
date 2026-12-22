@@ -10,7 +10,13 @@ Your logs never leave your machine: there is no network code, and it prints coun
 
 ## Install
 
-macOS, or Linux on x86_64 (checks the download against its published checksum):
+With [Homebrew](https://brew.sh), on macOS or Linux (x86_64):
+
+```bash
+brew install abdelrahmanwesamgad/tap/is-claude-nerfed
+```
+
+Without Homebrew, macOS, or Linux on x86_64 (checks the download against its published checksum):
 
 ```bash
 t=$(uname -m | sed s/arm64/aarch64/)-$([ "$(uname)" = Darwin ] && echo apple-darwin || echo unknown-linux-musl)
