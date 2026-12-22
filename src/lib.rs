@@ -14,6 +14,11 @@ fn h<T: Hash + ?Sized>(t: &T) -> u64 {
     s.finish()
 }
 
+/// Windows writes the same file as `C:\a` or `c:/a`.
+fn hash_path(p: &str) -> u64 {
+    if p.as_bytes().get(1) == Some(&b':') { h(p.replace('\\', "/").to_ascii_lowercase().as_str()) } else { h(p) }
+}
+
 /// Days since 1970-01-01 (Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -190,7 +195,7 @@ impl State {
                         if !self.first_time("u", id) {
                             // not counted again, but this session knows the file too
                             if matches!(b["name"].as_str(), Some("Read" | "Write")) {
-                                self.sess.entry(h(&(self.scope, sid))).or_default().known_paths.extend(b["input"]["file_path"].as_str().map(h));
+                                self.sess.entry(h(&(self.scope, sid))).or_default().known_paths.extend(b["input"]["file_path"].as_str().map(hash_path));
                             }
                             continue;
                         }
@@ -218,7 +223,7 @@ impl State {
         if s.streak == 3 {
             agg.retry_loops += 1; // one loop = 3 identical consecutive calls; longer streaks count once
         }
-        let path = input["file_path"].as_str().or_else(|| input["notebook_path"].as_str()).map(h);
+        let path = input["file_path"].as_str().or_else(|| input["notebook_path"].as_str()).map(hash_path);
         match name {
             "Read" => {
                 agg.reads += 1;
@@ -669,6 +674,8 @@ mod tests {
         .join(",");
         let a = feed(&[asst(T, "s", "m", "x", &b)]);
         assert_eq!((a.edits, a.edit_checked, a.blind_edits), (3, 2, 1));
+        let b = [tool("1", "Read", r#"{"file_path":"C:\\Users\\x\\a.rs"}"#), tool("2", "Edit", r#"{"file_path":"c:/Users/x/a.rs"}"#)].join(",");
+        assert_eq!(feed(&[asst(T, "s", "m", "x", &b)]).blind_edits, 0);
         // read in a different session does not count
         let a = feed(&[asst(T, "s1", "m1", "x", &tool("1", "Read", r#"{"file_path":"/a"}"#)), asst(T, "s2", "m2", "x", &tool("2", "Edit", r#"{"file_path":"/a"}"#))]);
         assert_eq!(a.blind_edits, 1);

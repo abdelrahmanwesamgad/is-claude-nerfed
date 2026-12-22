@@ -24,6 +24,16 @@ fn session(dir: &Path, n: usize, day: &str, model: &str, reads: usize) {
     fs::write(p.join(format!("{n}.jsonl")), l.join("\n")).unwrap();
 }
 
+#[test]
+fn finds_the_logs_without_being_told_where() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude/projects")).unwrap();
+    let out = |k: &str, v: &Path| Command::new(EXE).env_remove("CLAUDE_CONFIG_DIR").env(k, v).output().unwrap().status.success();
+    assert!(out(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, home.path()));
+    assert!(out("CLAUDE_CONFIG_DIR", &home.path().join(".claude")));
+    assert!(!out("CLAUDE_CONFIG_DIR", &home.path().join("missing")));
+}
+
 fn run(dir: &Path, extra: &[&str]) -> Output {
     Command::new(EXE).args(["--projects-dir", dir.to_str().unwrap(), "--today", TODAY]).args(extra).output().unwrap()
 }

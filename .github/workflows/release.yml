@@ -19,11 +19,11 @@ jobs:
     needs: create
     permissions:
       contents: write
-    # macOS too: GitHub's macOS runners are scarce and dropped releases; CI still tests on macOS
+    # macOS and Windows too: GitHub's macOS runners are scarce and dropped releases; CI still tests on both
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      TARGETS: x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin
+      TARGETS: x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu
       NAME: ${{ github.event.repository.name }}
     steps:
       - uses: actions/checkout@v4
@@ -38,9 +38,10 @@ jobs:
           export PATH="$PWD/zig/bin:$PATH"
           for t in $TARGETS; do
             rustup target add "$t"
-            case "$t" in *-darwin) b=zigbuild ;; *) b=build ;; esac
+            case "$t" in *-musl) b=build ;; *) b=zigbuild ;; esac
+            case "$t" in *-windows-*) f="$NAME.exe" ;; *) f="$NAME" ;; esac
             cargo "$b" --release --locked --target "$t"
-            tar -czf "$NAME-$t.tar.gz" -C "target/$t/release" "$NAME"
+            tar -czf "$NAME-$t.tar.gz" -C "target/$t/release" "$f"
             shasum -a 256 "$NAME-$t.tar.gz" > "$NAME-$t.tar.gz.sha256"
           done
       - run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$NAME"-*.tar.gz "$NAME"-*.tar.gz.sha256

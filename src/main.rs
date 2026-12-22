@@ -44,7 +44,10 @@ fn main() {
             _ => return fail(&format!("unknown argument: {a}\n\n{HELP}")),
         }
     }
-    let dir = dir.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude/projects")));
+    let dir = dir.or_else(|| {
+        let claude = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+        Some(claude.or_else(|| Some(std::env::home_dir()?.join(".claude")))?.join("projects"))
+    });
     let Some(dir) = dir else { return fail("cannot find a projects dir; pass --projects-dir") };
     let today = today.unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64 / 86400)

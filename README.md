@@ -1,18 +1,16 @@
 # is-claude-nerfed
 
-Compares your last 7 days of Claude Code sessions with the 30 days before, using only your own local session logs (`~/.claude/projects/**/*.jsonl`). It prints a verdict card per metric (up, down, flat) with the real numbers and sample sizes. One Rust binary, one dependency (`serde_json`), no network code.
+**Does Claude Code feel worse this week? Check it against your own logs.** It compares your last 7 days of Claude Code sessions with the 30 days before: how often it edits files it never read, how often it repeats the same failing call, how much it thinks. Each one gets up, down, flat or "could be chance", with the real numbers.
 
-Status: v0.1, tests run on macOS and Linux, against the log schema of one Claude Code install (Dec 2026). Not on crates.io; build from source.
+![Example card made from synthetic data](docs/example-card.svg)
+
+(Example data, not anyone's real numbers.)
+
+Your logs never leave your machine: there is no network code, and it prints counts and model names only, never prompts or file paths. One Rust binary, one dependency (`serde_json`). macOS, Linux and Windows.
 
 ## Install
 
-```bash
-cargo install --locked --git https://github.com/abdelrahmanwesamgad/is-claude-nerfed
-```
-
-Needs [Rust](https://rustup.rs). Runs on macOS and Linux.
-
-Without Rust, download the release binary (macOS, or Linux on x86_64) and check it against its published checksum:
+macOS, or Linux on x86_64 (checks the download against its published checksum):
 
 ```bash
 t=$(uname -m | sed s/arm64/aarch64/)-$([ "$(uname)" = Darwin ] && echo apple-darwin || echo unknown-linux-musl)
@@ -20,10 +18,24 @@ curl -fsSL --remote-name-all https://github.com/abdelrahmanwesamgad/is-claude-ne
 shasum -a 256 -c is-claude-nerfed-$t.tar.gz.sha256 && tar -xzf is-claude-nerfed-$t.tar.gz && ./is-claude-nerfed --version
 ```
 
+Windows (PowerShell):
+
+```powershell
+$f = "is-claude-nerfed-x86_64-pc-windows-gnu.tar.gz"
+curl.exe -fsSLO "https://github.com/abdelrahmanwesamgad/is-claude-nerfed/releases/latest/download/$f" -O "https://github.com/abdelrahmanwesamgad/is-claude-nerfed/releases/latest/download/$f.sha256"
+if ((Get-FileHash $f).Hash -eq (Get-Content "$f.sha256").Split(" ")[0]) { tar -xzf $f; .\is-claude-nerfed.exe --version } else { "checksum does not match" }
+```
+
+With [Rust](https://rustup.rs), on any of them:
+
+```bash
+cargo install --locked --git https://github.com/abdelrahmanwesamgad/is-claude-nerfed
+```
+
 ## Run
 
 ```console
-$ is-claude-nerfed                       # reads ~/.claude/projects
+$ is-claude-nerfed                       # reads ~/.claude/projects (or CLAUDE_CONFIG_DIR)
 $ is-claude-nerfed --json                # same data, machine-readable, plus per-day counts
 $ is-claude-nerfed --projects-dir DIR    # other log location (used by the tests)
 $ is-claude-nerfed --today 2026-12-22    # end of the recent window (default: today, UTC)
@@ -68,7 +80,7 @@ Verdict rule: "flat" if the change is within a fixed threshold (10% to 25% relat
 - Read-before-edit and blind-edit numbers are sensitive to how you work: Reads done in an earlier (resumed) session, or through Bash, are not seen. Do not read a high blind-edit rate as an error rate.
 - Retry loops include legitimate repeats (polling, scheduled wake-ups).
 - Sub-agent logs are included in tool counts and judged against their own reads.
-- Codex logs, Windows paths and other log layouts are not supported. The pre-filter and schema are specific to Claude Code's current JSONL; unknown record types are ignored, but a changed schema can silently give zeros.
+- Codex logs and other log layouts are not supported. Built and checked against the logs of one Claude Code install (macOS, Dec 2026); on Windows only the tests have run, not real logs. The pre-filter and schema are specific to Claude Code's current JSONL; unknown record types are ignored, but a changed schema can silently give zeros.
 
 ## Speed
 
