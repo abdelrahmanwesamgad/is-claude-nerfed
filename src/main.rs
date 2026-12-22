@@ -54,6 +54,9 @@ fn main() {
     });
     let st = match load(&dir) {
         Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return fail(&format!("no Claude Code logs at {}\nUse Claude Code on this computer first, or pass --projects-dir if your logs are somewhere else.", dir.display()))
+        }
         Err(e) => return fail(&format!("cannot read {}: {e}", dir.display())),
     };
     let r = report(&st, today);

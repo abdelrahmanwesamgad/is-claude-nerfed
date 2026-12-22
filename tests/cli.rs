@@ -206,3 +206,11 @@ fn unread_files_and_broken_lines_are_reported() {
     let out = String::from_utf8(run(d.path(), &[]).stdout).unwrap();
     assert!(out.contains("NOT COUNTED: 1 files or folders that could not be read, 1 broken lines"), "{out}");
 }
+
+#[test]
+fn missing_logs_say_what_to_do() {
+    let d = tempfile::tempdir().unwrap();
+    let o = Command::new(EXE).arg("--projects-dir").arg(d.path().join("none")).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.code() == Some(2) && err.contains("no Claude Code logs at") && err.contains("--projects-dir"), "{err}");
+}
