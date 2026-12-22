@@ -53,11 +53,11 @@ Windows: recent = last 7 days, baseline = the 30 days before that (UTC days). Va
 | thinking text length | mean characters per visible thinking block; unavailable when text is redacted |
 | thinking signature length | mean `signature` length per thinking block. A proxy for thinking size that works when text is redacted; that link is an assumption, not verified |
 | read-before-edit | (Read + Grep + Glob calls) / (Edit + Write + MultiEdit + NotebookEdit calls) |
-| blind-edit rate | Edit/MultiEdit/NotebookEdit calls on a file with no earlier Read of that path in the same log file and session. Write is excluded because it can create files |
+| blind-edit rate | Edit/MultiEdit/NotebookEdit calls on a file with no earlier Read or Write of that path in the same log file and session. Write is excluded because it can create files |
 | retry loops | per 100 tool calls; a loop is 3 identical consecutive calls (same tool, same input) in a session |
-| sessions per day, turns per session | context only; turns are user prompts that are not tool results or sub-agent traffic |
+| sessions per day, turns per session | context only; turns are user prompts that are not tool results, sub-agent traffic, records Claude Code writes itself or copies in resumed sessions. The baseline is divided by the days your logs reach back, since Claude Code deletes old logs |
 
-Verdict rule: "flat" if the change is within a fixed threshold (10% to 25% relative, per metric), otherwise up or down. A metric with too few samples says so instead of a direction. With fewer than 20 sessions in either window there are no verdicts at all, only numbers.
+Verdict rule: "flat" if the change is within a fixed threshold (10% to 25% relative, per metric), otherwise up or down. A change must also beat your own day-to-day variation (2.5 standard errors, computed over days), or the card says "could be chance". In 200 simulated users whose behavior did not change, each metric gave a false up or down in at most 5% of runs; version 0.1.1 did in up to 58%. A metric with too few samples says so instead of a direction. With fewer than 20 sessions in either window there are no verdicts at all, only numbers.
 
 ## What it cannot tell you
 
@@ -65,7 +65,7 @@ Verdict rule: "flat" if the change is within a fixed threshold (10% to 25% relat
 - Anything about quality of the answers. It does not read content.
 - Thinking depth, when thinking is redacted (empty text, signature only). On the logs this was built against, over 90% of thinking blocks were like that, so thinking length is mostly "unavailable" and the signature proxy is all there is.
 - Reasoning effort settings, token counts or cost. They are not used.
-- Read-before-edit and blind-edit numbers are sensitive to how you work: Reads done in an earlier (resumed) session, or through Bash, are not seen. In the author's logs about half of Edit calls had no earlier Read in the same file; only a minority of those had an error result, so do not read a high blind-edit rate as an error rate.
+- Read-before-edit and blind-edit numbers are sensitive to how you work: Reads done in an earlier (resumed) session, or through Bash, are not seen. Do not read a high blind-edit rate as an error rate.
 - Retry loops include legitimate repeats (polling, scheduled wake-ups).
 - Sub-agent logs are included in tool counts and judged against their own reads.
 - Codex logs, Windows paths and other log layouts are not supported. The pre-filter and schema are specific to Claude Code's current JSONL; unknown record types are ignored, but a changed schema can silently give zeros.

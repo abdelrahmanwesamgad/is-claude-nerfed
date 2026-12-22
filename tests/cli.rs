@@ -31,10 +31,10 @@ fn run(dir: &Path, extra: &[&str]) -> Output {
 fn fixture(recent: usize, base: usize) -> tempfile::TempDir {
     let d = tempdir().unwrap();
     for i in 0..recent {
-        session(d.path(), i, "2026-12-20", "model-new", 1);
+        session(d.path(), i, &format!("2026-12-{}", 17 + i % 4), "model-new", 1);
     }
     for i in 0..base {
-        session(d.path(), 1000 + i, "2026-12-01", "model-old", 3);
+        session(d.path(), 1000 + i, &format!("2026-12-0{}", 1 + i % 4), "model-old", 3);
     }
     d
 }

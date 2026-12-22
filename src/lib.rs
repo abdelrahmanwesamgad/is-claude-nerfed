@@ -89,7 +89,8 @@ impl Agg {
 
 #[derive(Default)]
 struct Sess {
-    read_paths: HashSet<u64>,
+    /// Files whose content the session knows: it read or wrote them.
+    known_paths: HashSet<u64>,
     last_call: u64,
     streak: u32,
 }
@@ -128,9 +129,13 @@ impl State {
         let Some(sid) = v["sessionId"].as_str() else { return };
         let sid = h(sid);
         let content = &v["message"]["content"];
+        // a resumed or forked session starts with a copy of the earlier records
+        let copy = v["uuid"].as_str().is_some_and(|u| !self.first_time("r", u));
         match v["type"].as_str() {
+            Some("user") if copy => {}
             Some("user") => {
-                let prompt = v["isSidechain"] != json!(true)
+                // isMeta and isCompactSummary records are written by Claude Code, not typed
+                let prompt = ["isSidechain", "isMeta", "isCompactSummary"].iter().all(|k| v[k] != json!(true))
                     && (content.is_string()
                         || content.as_array().is_some_and(|a| {
                             a.iter().any(|b| b["type"] == "text") && !a.iter().any(|b| b["type"] == "tool_result")
@@ -139,7 +144,7 @@ impl State {
                 d.sessions.insert(sid);
                 d.turns += prompt as u64;
             }
-            Some("assistant") => self.assistant(day, sid, &v),
+            Some("assistant") => self.assistant(day, sid, &v, copy),
             _ => {}
         }
     }
@@ -148,7 +153,7 @@ impl State {
         self.seen.insert(h(&(tag, h(t))))
     }
 
-    fn assistant(&mut self, day: i64, sid: u64, v: &Value) {
+    fn assistant(&mut self, day: i64, sid: u64, v: &Value, copy: bool) {
         let msg = &v["message"];
         let model = msg["model"].as_str().unwrap_or("unknown");
         if model == "<synthetic>" {
@@ -157,7 +162,9 @@ impl State {
         let msg_id = msg["id"].as_str().map(str::to_owned);
         let new_msg = msg_id.as_deref().is_none_or(|id| self.first_time("m", id));
         let mut agg = Agg::default();
-        agg.sessions.insert(sid);
+        if !copy {
+            agg.sessions.insert(sid);
+        }
         if new_msg {
             // logs are untrusted: no terminal escape sequences through a model id
             let model = model.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
@@ -181,6 +188,10 @@ impl State {
                 Some("tool_use") => {
                     if let Some(id) = b["id"].as_str() {
                         if !self.first_time("u", id) {
+                            // not counted again, but this session knows the file too
+                            if matches!(b["name"].as_str(), Some("Read" | "Write")) {
+                                self.sess.entry(h(&(self.scope, sid))).or_default().known_paths.extend(b["input"]["file_path"].as_str().map(h));
+                            }
                             continue;
                         }
                     }
@@ -211,17 +222,20 @@ impl State {
         match name {
             "Read" => {
                 agg.reads += 1;
-                s.read_paths.extend(path);
+                s.known_paths.extend(path);
             }
             "Grep" | "Glob" => agg.reads += 1,
             "Edit" | "MultiEdit" | "NotebookEdit" => {
                 agg.edits += 1;
                 if let Some(p) = path {
                     agg.edit_checked += 1;
-                    agg.blind_edits += !s.read_paths.contains(&p) as u64;
+                    agg.blind_edits += !s.known_paths.contains(&p) as u64;
                 }
             }
-            "Write" => agg.edits += 1, // may create a new file, so excluded from the blind-edit rate
+            "Write" => {
+                agg.edits += 1; // may create a new file, so excluded from the blind-edit rate
+                s.known_paths.extend(path);
+            }
             _ => {}
         }
     }
@@ -336,6 +350,8 @@ pub struct Metric {
     pub n_base: u64,
     pub min_n: u64,
     pub rel: f64,
+    /// Differences up to this size are ordinary day-to-day variation.
+    pub noise: f64,
     pub note: &'static str,
 }
 
@@ -345,11 +361,13 @@ impl Metric {
             return "no verdict";
         }
         let (Some(a), Some(b)) = (self.recent, self.base) else { return "unavailable" };
-        if self.n_recent < self.min_n || self.n_base < self.min_n {
+        if self.n_recent < self.min_n || self.n_base < self.min_n || self.noise.is_infinite() {
             return "too few samples";
         }
         if (a - b).abs() <= self.rel * b.abs() {
             "flat"
+        } else if (a - b).abs() <= self.noise {
+            "could be chance"
         } else if a > b {
             "up"
         } else {
@@ -359,7 +377,7 @@ impl Metric {
 }
 
 pub fn metrics(r: &Agg, b: &Agg, rdays: f64, bdays: f64) -> Vec<Metric> {
-    let m = |name, unit, recent, base, n_recent, n_base, min_n, rel, note| Metric { name, unit, recent, base, n_recent, n_base, min_n, rel, note };
+    let m = |name, unit, recent, base, n_recent, n_base, min_n, rel, note| Metric { name, unit, recent, base, n_recent, n_base, min_n, rel, noise: 0.0, note };
     vec![
         m("thinking text visible", "share of thinking blocks", ratio(r.think_visible, r.think_blocks), ratio(b.think_visible, b.think_blocks), r.think_blocks, b.think_blocks, 30, 0.10,
           "0 means thinking is redacted in the logs (empty text, signature only)"),
@@ -368,12 +386,37 @@ pub fn metrics(r: &Agg, b: &Agg, rdays: f64, bdays: f64) -> Vec<Metric> {
         m("thinking signature length", "chars per block (proxy)", ratio(r.think_sig_len, r.think_blocks), ratio(b.think_sig_len, b.think_blocks), r.think_blocks, b.think_blocks, 30, 0.15,
           "unverified proxy for thinking size; works when text is redacted"),
         m("read-before-edit", "Read+Grep+Glob per Edit/Write", ratio(r.reads, r.edits), ratio(b.reads, b.edits), r.edits, b.edits, 30, 0.15, ""),
-        m("blind-edit rate", "Edits to a file not Read earlier in the session", ratio(r.blind_edits, r.edit_checked), ratio(b.blind_edits, b.edit_checked), r.edit_checked, b.edit_checked, 30, 0.25,
+        m("blind-edit rate", "Edits to a file not read or written earlier in the session", ratio(r.blind_edits, r.edit_checked), ratio(b.blind_edits, b.edit_checked), r.edit_checked, b.edit_checked, 30, 0.25,
           "Write is excluded (it can create files)"),
         m("retry loops", "per 100 tool calls (3+ identical calls in a row)", ratio(r.retry_loops * 100, r.tool_calls), ratio(b.retry_loops * 100, b.tool_calls), r.tool_calls, b.tool_calls, 200, 0.25, ""),
         m("sessions per day", "calendar days (context)", Some(r.sessions.len() as f64 / rdays), Some(b.sessions.len() as f64 / bdays), r.sessions.len() as u64, b.sessions.len() as u64, 1, 0.25, "context, not quality"),
         m("turns per session", "user prompts (context)", ratio(r.turns, r.sessions.len() as u64), ratio(b.turns, b.sessions.len() as u64), r.sessions.len() as u64, b.sessions.len() as u64, 1, 0.25, "context, not quality"),
     ]
+}
+
+/// Numerator and denominator of a metric for one day.
+type Part = fn(&Agg) -> (f64, f64);
+/// In the order of `metrics`.
+const PARTS: [Part; 8] = [
+    |a| (a.think_visible as f64, a.think_blocks as f64),
+    |a| (a.think_text_len as f64, a.think_visible as f64),
+    |a| (a.think_sig_len as f64, a.think_blocks as f64),
+    |a| (a.reads as f64, a.edits as f64),
+    |a| (a.blind_edits as f64, a.edit_checked as f64),
+    |a| (a.retry_loops as f64 * 100.0, a.tool_calls as f64),
+    |a| (a.sessions.len() as f64, 1.0),
+    |a| (a.turns as f64, a.sessions.len() as f64),
+];
+
+/// Squared standard error of a pooled ratio, from how much its days differ. Infinite with fewer than 3 days of data.
+fn ratio_var(days: &[(f64, f64)]) -> f64 {
+    let days: Vec<_> = days.iter().filter(|d| d.1 > 0.0).collect();
+    let k = days.len() as f64;
+    if k < 3.0 {
+        return f64::INFINITY;
+    }
+    let (n, d) = days.iter().fold((0.0, 0.0), |s, x| (s.0 + x.0, s.1 + x.1));
+    days.iter().map(|x| (x.0 - n / d * x.1).powi(2)).sum::<f64>() / (d * d) * k / (k - 1.0)
 }
 
 /// Total variation distance between two model-share distributions (0..1).
@@ -412,7 +455,15 @@ pub fn report(st: &State, today: i64) -> Report {
     let recent = window(&st.days, today - 6, today);
     let base = window(&st.days, today - 36, today - 7);
     let allowed = recent.sessions.len() >= MIN_SESSIONS && base.sessions.len() >= MIN_SESSIONS;
-    Report { today, metrics: metrics(&recent, &base, 7.0, 30.0), shift: model_shift(&recent, &base), allowed, recent, base }
+    // Claude Code deletes old logs (after 30 days by default), so the baseline may not reach back 30 days
+    let first = st.days.keys().next().map_or(today - 36, |d| (*d).clamp(today - 36, today - 7));
+    let mut metrics = metrics(&recent, &base, 7.0, (today - 6 - first) as f64);
+    for (m, part) in metrics.iter_mut().zip(PARTS) {
+        let var = |from, to| ratio_var(&st.days.range(from..=to).map(|(_, a)| part(a)).collect::<Vec<_>>());
+        // 2.5 standard errors: about 95 % with the few days a window has
+        m.noise = 2.5 * (var(today - 6, today) + var(today - 36, today - 7)).sqrt();
+    }
+    Report { today, metrics, shift: model_shift(&recent, &base), allowed, recent, base }
 }
 
 fn shares(a: &Agg) -> Value {
@@ -432,7 +483,7 @@ impl Report {
 
     pub fn to_json(&self, st: &State) -> Value {
         let ms: Vec<Value> = self.metrics.iter().map(|m| json!({"name": m.name, "unit": m.unit, "recent": m.recent, "baseline": m.base,
-            "n_recent": m.n_recent, "n_baseline": m.n_base, "verdict": m.verdict(self.allowed), "note": m.note})).collect();
+            "n_recent": m.n_recent, "n_baseline": m.n_base, "noise": m.noise.is_finite().then_some(m.noise), "verdict": m.verdict(self.allowed), "note": m.note})).collect();
         let days: Vec<Value> = st.days.iter().map(|(d, a)| json!({"day": fmt_day(*d), "sessions": a.sessions.len(), "turns": a.turns,
             "thinking_blocks": a.think_blocks, "thinking_visible": a.think_visible, "reads": a.reads, "edits": a.edits,
             "blind_edits": a.blind_edits, "edit_checked": a.edit_checked, "tool_calls": a.tool_calls, "retry_loops": a.retry_loops,
@@ -643,7 +694,7 @@ mod tests {
 
     #[test]
     fn verdicts_and_min_samples() {
-        let m = |a, b, n| Metric { name: "t", unit: "", recent: a, base: b, n_recent: n, n_base: n, min_n: 30, rel: 0.1, note: "" };
+        let m = |a, b, n| Metric { name: "t", unit: "", recent: a, base: b, n_recent: n, n_base: n, min_n: 30, rel: 0.1, noise: 0.0, note: "" };
         assert_eq!(m(Some(1.5), Some(1.0), 50).verdict(true), "up");
         assert_eq!(m(Some(0.5), Some(1.0), 50).verdict(true), "down");
         assert_eq!(m(Some(1.05), Some(1.0), 50).verdict(true), "flat");
@@ -660,6 +711,38 @@ mod tests {
         let svg = report(&st, parse_day(T).unwrap()).to_svg();
         assert!(svg.contains("&lt;a&amp;&quot;b&apos;&gt;? 100%"), "{svg}");
         assert!(!svg.contains("arn:") && !svg.contains('\u{1}') && !svg.contains("<a"));
+    }
+
+    #[test]
+    fn a_change_must_beat_the_day_to_day_variation() {
+        assert!(ratio_var(&[(1.0, 2.0), (5.0, 9.0)]).is_infinite());
+        assert_eq!(ratio_var(&[(1.0, 2.0), (2.0, 4.0), (3.0, 6.0)]), 0.0);
+        let m = |noise| Metric { name: "t", unit: "", recent: Some(2.0), base: Some(1.0), n_recent: 50, n_base: 50, min_n: 30, rel: 0.1, noise, note: "" };
+        assert_eq!([0.5, 1.5, f64::INFINITY].map(|n| m(n).verdict(true)), ["up", "could be chance", "too few samples"]);
+    }
+
+    #[test]
+    fn baseline_covers_only_the_days_that_have_logs() {
+        let mut st = State::default();
+        let today = parse_day(T).unwrap();
+        for d in 0..24 {
+            for k in 0..4 {
+                st.ingest(&format!(r#"{{"type":"user","timestamp":"{}T01:00:00Z","sessionId":"{d}-{k}","message":{{"content":"x"}}}}"#, fmt_day(today - d)));
+            }
+        }
+        let r = report(&st, today);
+        assert_eq!((r.metrics[6].recent, r.metrics[6].base, r.metrics[6].verdict(r.allowed)), (Some(4.0), Some(4.0), "flat"));
+    }
+
+    #[test]
+    fn copied_and_generated_records_are_not_turns_and_written_files_are_known() {
+        let u = |id: &str, s: &str, extra: &str| format!(r#"{{"type":"user","uuid":"{id}","timestamp":"{T}","sessionId":"{s}",{extra}"message":{{"content":"x"}}}}"#);
+        let a = feed(&[u("1", "a", ""), u("1", "b", ""), u("2", "a", r#""isMeta":true,"#), u("3", "a", r#""isCompactSummary":true,"#)]);
+        assert_eq!((a.turns, a.sessions.len()), (1, 1));
+        let (w, e) = (tool("1", "Write", r#"{"file_path":"/x"}"#), tool("2", "Edit", r#"{"file_path":"/x"}"#));
+        // session b is a resumed copy of a: it knows the file as well
+        let a = feed(&[asst(T, "a", "m1", "x", &w), asst(T, "b", "m1", "x", &w), asst(T, "b", "m2", "x", &e)]);
+        assert_eq!((a.edits, a.edit_checked, a.blind_edits), (2, 1, 0));
     }
 
     #[test]

@@ -73,7 +73,7 @@ fn main() {
     }
     println!("is-claude-nerfed");
     println!("recent   {} .. {} (7 days)", fmt_day(today - 6), fmt_day(today));
-    println!("baseline {} .. {} (30 days)", fmt_day(today - 36), fmt_day(today - 7));
+    println!("baseline {} .. {} ({} days with logs)", fmt_day(today - 36), fmt_day(today - 7), st.days.range(today - 36..=today - 7).count());
     println!("sessions: recent {}, baseline {} (need {MIN_SESSIONS}+ in each window for a verdict)", r.recent.sessions.len(), r.base.sessions.len());
     println!("logs: {} files", st.files);
     if st.unreadable + st.bad_lines as usize > 0 {
