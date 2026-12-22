@@ -18,6 +18,12 @@ curl -fsSL --remote-name-all https://github.com/abdelrahmanwesamgad/is-claude-ne
 shasum -a 256 -c is-claude-nerfed-$t.tar.gz.sha256 && tar -xzf is-claude-nerfed-$t.tar.gz && ./is-claude-nerfed --version
 ```
 
+Then put it on your PATH, so `is-claude-nerfed` works from any folder:
+
+```bash
+sudo mkdir -p /usr/local/bin && sudo mv is-claude-nerfed /usr/local/bin/
+```
+
 Windows (PowerShell):
 
 ```powershell
@@ -25,6 +31,8 @@ $f = "is-claude-nerfed-x86_64-pc-windows-gnu.tar.gz"
 curl.exe -fsSLO "https://github.com/abdelrahmanwesamgad/is-claude-nerfed/releases/latest/download/$f" -O "https://github.com/abdelrahmanwesamgad/is-claude-nerfed/releases/latest/download/$f.sha256"
 if ((Get-FileHash $f).Hash -eq (Get-Content "$f.sha256").Split(" ")[0]) { tar -xzf $f; .\is-claude-nerfed.exe --version } else { "checksum does not match" }
 ```
+
+Run it from that folder as `.\is-claude-nerfed.exe`, or move it to a folder on your PATH.
 
 With [Rust](https://rustup.rs), on any of them:
 
