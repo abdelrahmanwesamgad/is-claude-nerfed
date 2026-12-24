@@ -214,3 +214,84 @@ fn missing_logs_say_what_to_do() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.code() == Some(2) && err.contains("no Claude Code logs at") && err.contains("--projects-dir"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn pipes_and_devices_named_like_logs_are_skipped_not_read() {
+    let d = fixture(1, 0);
+    assert!(Command::new("mkfifo").arg(d.path().join("pipe.jsonl")).status().unwrap().success());
+    std::os::unix::fs::symlink("/dev/zero", d.path().join("zero.jsonl")).unwrap();
+    let o = run(d.path(), &[]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && out.contains("NOT COUNTED: 2 files"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_argument_is_not_a_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+    for args in [&["--projects-dir".as_ref(), bad][..], &[bad], &["--today".as_ref(), bad]] {
+        let o = Command::new(EXE).args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+#[test]
+fn provider_model_ids_do_not_print_account_numbers_or_paths() {
+    let d = tempdir().unwrap();
+    session(d.path(), 1, "2026-12-20", "arn:aws:bedrock:us:123456789012:inference-profile/my-model", 1);
+    for extra in [&[][..], &["--json"]] {
+        let out = String::from_utf8(run(d.path(), extra).stdout).unwrap();
+        assert!(out.contains("my-model") && !out.contains("123456789012"), "{out}");
+    }
+}
+
+#[test]
+fn card_never_writes_over_a_log_even_with_force() {
+    let d = fixture(1, 0);
+    let log = d.path().join("proj-private-name/0.jsonl");
+    let before = fs::read(&log).unwrap();
+    assert_eq!(card(d.path(), &log, &["--force"]).status.code(), Some(2));
+    assert_eq!(fs::read(&log).unwrap(), before);
+}
+
+#[test]
+fn an_empty_old_or_future_log_folder_says_why_there_is_nothing() {
+    let say = |d: &Path| String::from_utf8(run(d, &[]).stdout).unwrap();
+    let d = tempdir().unwrap();
+    assert!(say(d.path()).contains("NO DATA: no Claude Code session records"));
+    session(d.path(), 1, "2025-01-02", "m", 1);
+    assert!(say(d.path()).contains("your logs run from 2025-01-02 to 2025-01-02"));
+    session(d.path(), 2, "2099-01-01", "m", 1);
+    assert!(say(d.path()).contains("records dated after 2026-12-22 (latest 2099-01-01)"));
+}
+
+#[test]
+fn cut_off_and_binary_lines_are_counted() {
+    let d = tempdir().unwrap();
+    fs::write(d.path().join("cut.jsonl"), "{\"parentUuid\":\"x\",\"mess").unwrap();
+    fs::write(d.path().join("bin.jsonl"), [0u8, 159, 146, 150]).unwrap();
+    fs::write(d.path().join("empty.jsonl"), "").unwrap();
+    let out = String::from_utf8(run(d.path(), &[]).stdout).unwrap();
+    assert!(out.contains("2 broken lines"), "{out}");
+}
+
+#[test]
+fn a_file_instead_of_a_folder_says_so_and_hides_the_home_dir() {
+    let home = tempdir().unwrap();
+    fs::write(home.path().join("f"), "x").unwrap();
+    let o = Command::new(EXE).env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, home.path()).arg("--projects-dir").arg(home.path().join("f")).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.code() == Some(2) && err.contains("is a file") && !err.contains(home.path().to_str().unwrap()), "{err}");
+}
+
+#[test]
+fn a_file_bigger_than_one_chunk_is_counted_whole() {
+    let d = tempdir().unwrap();
+    let pad = "x".repeat(1 << 20);
+    let lines: String = (0..20).map(|i| format!("{{\"type\":\"user\",\"timestamp\":\"2026-12-20T00:00:00Z\",\"sessionId\":\"s{i}\",\"message\":{{\"content\":\"{pad}\"}}}}\n")).collect();
+    fs::write(d.path().join("big.jsonl"), lines).unwrap();
+    let out = String::from_utf8(run(d.path(), &[]).stdout).unwrap();
+    assert!(out.contains("sessions: recent 20,"), "{out}");
+}

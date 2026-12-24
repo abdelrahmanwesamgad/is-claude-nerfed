@@ -5,6 +5,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
 
 pub const MIN_SESSIONS: usize = 20;
 
@@ -171,8 +172,9 @@ impl State {
             agg.sessions.insert(sid);
         }
         if new_msg {
-            // logs are untrusted: no terminal escape sequences through a model id
-            let model = model.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+            // logs are untrusted: no terminal escape sequences through a model id. Some providers
+            // use an ARN or a path as the id (account numbers, names): keep the last segment only.
+            let model = model.rsplit('/').next().unwrap_or(model).chars().map(|c| if c.is_control() { '?' } else { c }).collect();
             *agg.models.entry(model).or_default() += 1;
         }
         for b in msg["content"].as_array().into_iter().flatten() {
@@ -250,30 +252,41 @@ impl State {
 fn parse_line(line: &str) -> Option<Option<Value>> {
     // cheap pre-filter: skip the many large record types we do not use
     if !line.contains("\"type\":\"assistant\"") && !line.contains("\"type\":\"user\"") {
-        return None;
+        // not a whole JSON object: cut off or not a log at all
+        let t = line.trim();
+        return (!t.is_empty() && !(t.starts_with('{') && t.ends_with('}'))).then_some(None);
     }
     Some(serde_json::from_str(line).ok())
 }
 
-/// The records, and whether the file was read to its end.
-fn parse_file(f: &Path) -> (Vec<Option<Value>>, bool) {
+/// Records of one file; the last chunk says whether the file was read to its end.
+type Chunk = (Vec<Option<Value>>, Option<bool>);
+
+/// Sends a file in chunks, so a huge log is never held in memory whole. False = the receiver is gone.
+fn parse_file(f: &Path, tx: &SyncSender<Chunk>) -> bool {
     use std::io::BufRead;
-    let mut out = vec![];
-    let Ok(file) = std::fs::File::open(f) else { return (out, false) };
+    let Ok(file) = std::fs::File::open(f) else { return tx.send((vec![], Some(false))).is_ok() };
     let mut r = std::io::BufReader::with_capacity(1 << 18, file);
-    let mut buf = vec![];
+    let (mut out, mut bytes, mut buf) = (vec![], 0, vec![]);
     loop {
         match r.read_until(b'\n', &mut buf) {
-            Ok(0) => return (out, true),
+            Ok(0) => return tx.send((out, Some(true))).is_ok(),
             Ok(_) => {}
-            Err(_) => return (out, false),
+            Err(_) => return tx.send((out, Some(false))).is_ok(),
         }
         // from_utf8 first: far faster than from_utf8_lossy on the (normal) valid lines
         out.extend(match std::str::from_utf8(&buf) {
             Ok(s) => parse_line(s),
             Err(_) => parse_line(&String::from_utf8_lossy(&buf)),
         });
+        bytes += buf.len();
         buf.clear();
+        if bytes >= 8 << 20 {
+            if tx.send((std::mem::take(&mut out), None)).is_err() {
+                return false;
+            }
+            bytes = 0;
+        }
     }
 }
 
@@ -296,7 +309,12 @@ pub fn jsonl_files(dir: &Path) -> (Vec<PathBuf>, usize) {
             if p.is_dir() {
                 stack.push(p);
             } else if p.extension().is_some_and(|x| x == "jsonl") {
-                out.push(p);
+                // a pipe or a device never ends; a broken link is left to fail at open and be counted
+                if std::fs::metadata(&p).is_ok_and(|m| !m.is_file()) {
+                    unreadable += 1;
+                } else {
+                    out.push(p);
+                }
             }
         }
     }
@@ -317,7 +335,7 @@ pub fn load(dir: &Path) -> std::io::Result<State> {
                 let files = &files;
                 s.spawn(move || {
                     for f in files.iter().skip(w).step_by(n) {
-                        if tx.send(parse_file(f)).is_err() {
+                        if !parse_file(f, &tx) {
                             break;
                         }
                     }
@@ -328,9 +346,14 @@ pub fn load(dir: &Path) -> std::io::Result<State> {
         for (i, f) in files.iter().enumerate() {
             st.scope = h(f);
             // a closed channel means that worker panicked; scope re-raises it on exit
-            let Ok((records, complete)) = rxs[i % n].recv() else { break };
-            st.unreadable += !complete as usize;
-            records.into_iter().for_each(|v| st.apply(v));
+            loop {
+                let Ok((records, done)) = rxs[i % n].recv() else { return };
+                records.into_iter().for_each(|v| st.apply(v));
+                if let Some(complete) = done {
+                    st.unreadable += !complete as usize;
+                    break;
+                }
+            }
         }
     });
     Ok(st)
@@ -582,8 +605,7 @@ impl Report {
         for (y, label, a) in [(504, "recent", &self.recent), (532, "baseline", &self.base)] {
             let mix: Vec<String> = top_models(a)
                 .iter()
-                // ids can be ARNs or paths on some providers: keep the last segment only
-                .map(|(k, p)| format!("{} {p:.0}%", k.rsplit('/').next().unwrap_or(k).chars().take(32).collect::<String>()))
+                .map(|(k, p)| format!("{} {p:.0}%", k.chars().take(32).collect::<String>()))
                 .collect();
             text(40, y, 20, FG, "start", &format!("{label}: {}", if mix.is_empty() { "no data".into() } else { mix.join(", ") }));
         }
@@ -623,7 +645,7 @@ mod tests {
     #[test]
     fn parser_skips_junk_and_unknown_records() {
         let mut st = State::default();
-        for l in ["", "not json", r#"{"type":"assistant","trunc"#, r#"{"type":"assistant"}"#, r#"{"type":"cost-state","x":1}"#, r#"{"type":"assistant","timestamp":"bad","sessionId":"s"}"#] {
+        for l in ["", r#"{"type":"assistant","trunc"#, r#"{"type":"assistant"}"#, r#"{"type":"cost-state","x":1}"#, r#"{"type":"assistant","timestamp":"bad","sessionId":"s"}"#] {
             st.ingest(l);
         }
         assert!(st.days.is_empty());

@@ -1,6 +1,6 @@
 use is_claude_nerfed::*;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // std's print macros panic when the reader is gone (`| head`); losing the rest of the text is fine, crashing is not.
 macro_rules! println { ($($t:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($t)*))); }} }
@@ -22,20 +22,25 @@ Writes nothing except the --card file. No network. Prints counts and ratios only
 fn main() {
     let (mut dir, mut json, mut today) = (None, false, None);
     let (mut card, mut force) = (None, false);
-    let mut args = std::env::args().skip(1);
+    // args_os: std::env::args panics on a file name that is not UTF-8
+    let mut args = std::env::args_os().skip(1);
+    let flag = |p: &std::ffi::OsString| p.to_string_lossy().starts_with("--");
     while let Some(a) = args.next() {
-        match a.as_str() {
+        let a = a.to_string_lossy();
+        match a.as_ref() {
             "--json" => json = true,
             "--force" => force = true,
-            "--card" => match args.next().filter(|p| !p.starts_with("--")) {
+            "--card" => match args.next().filter(|p| !flag(p)) {
+                // logs are only ever read, even with --force
+                Some(p) if Path::new(&p).extension().is_some_and(|x| x.eq_ignore_ascii_case("jsonl")) => return fail("--card will not write over a .jsonl log file; name the card something.svg"),
                 Some(p) => card = Some(PathBuf::from(p)),
                 None => return fail("--card needs a file path"),
             },
-            "--projects-dir" => match args.next().filter(|p| !p.starts_with("--")) {
+            "--projects-dir" => match args.next().filter(|p| !flag(p)) {
                 Some(p) => dir = Some(PathBuf::from(p)),
                 None => return fail("--projects-dir needs a directory"),
             },
-            "--today" => match args.next().filter(|s| s.len() == 10).and_then(|s| parse_day(&s)) {
+            "--today" => match args.next().and_then(|s| s.into_string().ok()).filter(|s| s.len() == 10).and_then(|s| parse_day(&s)) {
                 Some(d) => today = Some(d),
                 None => return fail("--today needs a real date like 2026-12-22"),
             },
@@ -55,9 +60,10 @@ fn main() {
     let st = match load(&dir) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return fail(&format!("no Claude Code logs at {}\nUse Claude Code on this computer first, or pass --projects-dir if your logs are somewhere else.", dir.display()))
+            return fail(&format!("no Claude Code logs at {}\nUse Claude Code on this computer first, or pass --projects-dir if your logs are somewhere else.", tilde(&dir)))
         }
-        Err(e) => return fail(&format!("cannot read {}: {e}", dir.display())),
+        Err(_) if dir.is_file() => return fail(&format!("{} is a file; --projects-dir needs the folder that holds the logs", tilde(&dir))),
+        Err(e) => return fail(&format!("cannot read {}: {e}", tilde(&dir))),
     };
     let r = report(&st, today);
     if let Some(p) = card {
@@ -69,9 +75,9 @@ fn main() {
             o.create_new(true);
         }
         match o.open(&p).and_then(|mut f| f.write_all(r.to_svg().as_bytes())) {
-            Ok(()) => eprintln!("card written to {}", p.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return fail(&format!("{} exists; pass --force to overwrite", p.display())),
-            Err(e) => return fail(&format!("cannot write {}: {e}", p.display())),
+            Ok(()) => eprintln!("card written to {}", tilde(&p)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return fail(&format!("{} exists; pass --force to overwrite", tilde(&p))),
+            Err(e) => return fail(&format!("cannot write {}: {e}", tilde(&p))),
         }
     }
     if json {
@@ -84,6 +90,18 @@ fn main() {
     println!("logs: {} files", st.files);
     if st.unreadable + st.bad_lines as usize > 0 {
         println!("NOT COUNTED: {} files or folders that could not be read, {} broken lines", st.unreadable, st.bad_lines);
+    }
+    match (st.days.keys().next(), st.days.keys().next_back()) {
+        (None, _) => println!("NO DATA: no Claude Code session records found. --projects-dir should be the `projects` folder inside your Claude folder (default ~/.claude/projects)."),
+        (Some(&first), Some(&last)) => {
+            if st.days.range(today - 36..=today).next().is_none() {
+                println!("NO DATA in these windows: your logs run from {} to {}.", fmt_day(first), fmt_day(last));
+            }
+            if last > today {
+                println!("NOT COUNTED: records dated after {} (latest {}). Check your computer's clock or --today.", fmt_day(today), fmt_day(last));
+            }
+        }
+        _ => {}
     }
     if !r.allowed {
         println!("NO VERDICT: too few sessions. Numbers below are shown for reference only.");
@@ -101,6 +119,14 @@ fn main() {
         println!("\nThinking text is redacted in your recent logs: thinking length cannot be measured, only the signature proxy.");
     }
     println!("\n{CAVEAT}");
+}
+
+/// Error messages get pasted into bug reports: no user name in them.
+fn tilde(p: &Path) -> String {
+    match std::env::home_dir().filter(|h| h.parent().is_some()).and_then(|h| p.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => p.display().to_string(),
+    }
 }
 
 fn fail(msg: &str) {
