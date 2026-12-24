@@ -106,4 +106,4 @@ Runtime is dominated by reading logs, which are parsed on all cores. On the auth
 
 ## License
 
-MIT
+is-claude-nerfed is free to use, change and share, but not to sell. The code is public. The exact terms are the MIT License plus the Commons Clause, in [LICENSE](LICENSE). Versions up to commit d25f288 (release v0.1.5) were under the plain MIT License and stay that way.

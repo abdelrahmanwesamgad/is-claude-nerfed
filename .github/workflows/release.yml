@@ -42,7 +42,8 @@ jobs:
             case "$t" in *-musl) b=build ;; *) b=zigbuild ;; esac
             case "$t" in *-windows-*) f="$NAME.exe" ;; *) f="$NAME" ;; esac
             cargo "$b" --release --locked --target "$t"
-            tar -czf "$NAME-$t.tar.gz" -C "target/$t/release" "$f"
+            cp LICENSE "target/$t/release/LICENSE"
+            tar -czf "$NAME-$t.tar.gz" -C "target/$t/release" "$f" LICENSE
             shasum -a 256 "$NAME-$t.tar.gz" > "$NAME-$t.tar.gz.sha256"
           done
       - run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "$NAME"-*.tar.gz "$NAME"-*.tar.gz.sha256
